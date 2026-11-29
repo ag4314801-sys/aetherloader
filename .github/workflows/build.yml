@@ -1,0 +1,37 @@
+name: Build AetherLoader (Fabric 1.21.11)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+
+      - name: Build remapped mod JAR
+        run: gradle build --no-daemon
+
+      - name: Upload compiled JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aetherloader-1.21.11-jar
+          path: |
+            build/libs/aetherloader-*.jar
+            !build/libs/*-sources.jar
