@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "aetherloader",
+  "version": "${version}",
+  "name": "AetherLoader",
+  "description": "Standalone runtime Fabric mod injection engine, in-game Modrinth store with auto-dependency resolution, standard mod manager, and dark-glassmorphic config & diagnostics suite.",
+  "authors": [
+    "AetherLoader"
+  ],
+  "contact": {},
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.aetherloader.AetherLoaderClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.10",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
