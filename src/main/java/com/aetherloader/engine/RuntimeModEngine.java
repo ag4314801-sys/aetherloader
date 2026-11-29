@@ -1,6 +1,8 @@
 package com.aetherloader.engine;
 
+import com.aetherloader.AetherLoaderClient;
 import com.aetherloader.agent.ZeroFlagAgentAttacher;
+import com.aetherloader.modrinth.ModrinthClient;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
@@ -13,6 +15,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
@@ -30,7 +33,6 @@ import java.util.Comparator;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
-import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
@@ -38,16 +40,19 @@ import java.util.stream.Stream;
 
 /**
  * Standalone runtime Fabric mod & Mixin injection engine for ModSwitcher 1.2.
- * Uses null-safe Optional lookups throughout, verifies FabricLoader.isModLoaded("fabric-language-kotlin")
- * before invoking Kotlin mod entrypoints, and routes Mixin mods cleanly to /mods in Standard Mode.
+ * Live-loads fabric-language-kotlin into KnotClassLoader and invokes KotlinAdapter
+ * via reflection so Kotlin mods (such as VeinMiner) hot-swap live in /hotmods.
  */
 public final class RuntimeModEngine {
-
-    public static final String KOTLIN_RESTART_MSG = "Moved to /mods (Requires restart for Kotlin adapter)";
 
     private static final Logger LOGGER = LoggerFactory.getLogger("ModSwitcher");
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final int MAX_LOG_ENTRIES = 300;
+
+    private static final List<String> KOTLIN_ADAPTER_CLASSES = List.of(
+        "net.fabricmc.loader.impl.language.kotlin.KotlinAdapter",
+        "net.fabricmc.language.kotlin.KotlinAdapter"
+    );
 
     public enum LogLevel {
         INFO(0xFF94A3B8),
@@ -183,9 +188,6 @@ public final class RuntimeModEngine {
         }
     }
 
-    /**
-     * Null-safe ModContainer lookup using Optional#orElse(null).
-     */
     public ModContainer findModContainer(String modId) {
         if (modId == null || modId.isBlank()) {
             return null;
@@ -194,13 +196,15 @@ public final class RuntimeModEngine {
     }
 
     /**
-     * Verifies whether fabric-language-kotlin was already loaded at boot by FabricLoader.
+     * Ensures fabric-language-kotlin is present and injected into Fabric's KnotClassLoader
+     * (downloading it automatically from Modrinth if not found locally in /hotmods or /mods).
      */
-    public boolean isKotlinAdapterAvailable() {
-        return FabricLoader.getInstance().isModLoaded("fabric-language-kotlin");
-    }
+    public void ensureKotlinRuntimeLoaded() {
+        if (resolveKotlinAdapterClass(Thread.currentThread().getContextClassLoader()) != null) {
+            return;
+        }
 
-    public void ensureKotlinJarOnClasspath() {
+        // 1. Check /hotmods and /mods for an existing fabric-language-kotlin JAR
         for (Path dir : List.of(hotModsDir, standardModsDir)) {
             if (!Files.isDirectory(dir)) {
                 continue;
@@ -216,9 +220,17 @@ public final class RuntimeModEngine {
                     .orElse(null);
                 if (flkJar != null) {
                     mixinInjector.addJarToFabricClasspath(flkJar);
+                    log(LogLevel.INFO, "Injected local " + flkJar.getFileName() + " into KnotClassLoader.");
                     return;
                 }
             } catch (IOException ignored) {}
+        }
+
+        // 2. Auto-download fabric-language-kotlin for 1.21.11 from Modrinth and inject into KnotClassLoader
+        ModrinthClient modrinth = AetherLoaderClient.getModrinthClient();
+        if (modrinth != null) {
+            log(LogLevel.INFO, "Downloading fabric-language-kotlin for live KotlinAdapter support...");
+            modrinth.downloadAndInjectFabricLanguageKotlin(this);
         }
     }
 
@@ -296,13 +308,6 @@ public final class RuntimeModEngine {
             return new InjectionResult(true, msg, false, true);
         }
 
-        // Kotlin adapter guard: verify fabric-language-kotlin was loaded at boot before invoking entrypoints
-        if (mod.requiresKotlinAdapter() && !isKotlinAdapterAvailable()) {
-            routeToStandardMods(mod, mod.name() + " [Kotlin]");
-            log(LogLevel.WARN, mod.name() + ": " + KOTLIN_RESTART_MSG);
-            return new InjectionResult(true, KOTLIN_RESTART_MSG, false, true);
-        }
-
         MinecraftClient client = MinecraftClient.getInstance();
         if (mod.compatibility() == ModCompatibility.WORLD_RELOAD && WorldReloadBridge.canSaveAndRejoin(client)) {
             pendingWorldReloadMod = mod;
@@ -329,13 +334,6 @@ public final class RuntimeModEngine {
             return new InjectionResult(true, msg, false, true);
         }
 
-        // Kotlin adapter guard right before loading/invoking entrypoints
-        if (mod.requiresKotlinAdapter() && !isKotlinAdapterAvailable()) {
-            routeToStandardMods(mod, mod.name() + " [Kotlin]");
-            log(LogLevel.WARN, mod.name() + ": " + KOTLIN_RESTART_MSG);
-            return new InjectionResult(true, KOTLIN_RESTART_MSG, false, true);
-        }
-
         Path targetJar = mod.jarPath();
         if (!mod.enabled() && targetJar.getFileName().toString().endsWith(".jar.disabled")) {
             try {
@@ -358,29 +356,38 @@ public final class RuntimeModEngine {
 
         try {
             ScannedModInfo freshInfo = ModMetadataAnalyzer.analyze(targetJar);
-            if (freshInfo.requiresKotlinAdapter() && !isKotlinAdapterAvailable()) {
-                routeToStandardMods(freshInfo, freshInfo.name() + " [Kotlin]");
-                log(LogLevel.WARN, freshInfo.name() + ": " + KOTLIN_RESTART_MSG);
-                return new InjectionResult(true, KOTLIN_RESTART_MSG, false, true);
+
+            // 1. Live-load fabric-language-kotlin into KnotClassLoader first for Kotlin / Silk mods
+            if (freshInfo.requiresKotlinAdapter() || freshInfo.dependsOnSilk()) {
+                ensureKotlinRuntimeLoaded();
             }
 
+            // 2. Append target mod JAR to Fabric's active KnotClassLoader
             mixinInjector.addJarToFabricClasspath(targetJar);
 
+            // 3. Weave & retransform Mixins live
             if (freshInfo.hasMixins()) {
                 LiveMixinInjector.MixinInjectionHandle handle = mixinInjector.injectMixins(freshInfo);
                 retransformedCount = handle.retransformedCount();
             }
 
+            // 4. Create isolated URLClassLoader parented to Fabric's knot classloader
             ClassLoader knotParent = Thread.currentThread().getContextClassLoader();
             if (knotParent == null) {
                 knotParent = RuntimeModEngine.class.getClassLoader();
             }
             classLoader = new IsolatedModClassLoader(freshInfo.id(), targetJar, knotParent);
 
+            ModContainer container = findModContainer(freshInfo.id());
+            if (container == null) {
+                container = findModContainer(AetherLoaderClient.MOD_ID);
+            }
+
             log(LogLevel.INFO, "Injecting " + freshInfo.name() + " v" + freshInfo.version() + " (" + freshInfo.id() + ")...");
 
-            for (String epClassName : freshInfo.mainEntrypoints()) {
-                Object instance = instantiateEntrypoint(classLoader, epClassName);
+            // 5. Invoke main entrypoints (with live KotlinAdapter support for Kotlin singletons)
+            for (ScannedModInfo.EntrypointSpec ep : freshInfo.mainEntrypoints()) {
+                Object instance = instantiateEntrypoint(classLoader, container, ep, ModInitializer.class);
                 createdEntrypoints.add(instance);
                 if (instance instanceof ModInitializer initializer) {
                     initializer.onInitialize();
@@ -389,8 +396,9 @@ public final class RuntimeModEngine {
                 }
             }
 
-            for (String epClassName : freshInfo.clientEntrypoints()) {
-                Object instance = instantiateEntrypoint(classLoader, epClassName);
+            // 6. Invoke client entrypoints (with live KotlinAdapter support for Kotlin singletons)
+            for (ScannedModInfo.EntrypointSpec ep : freshInfo.clientEntrypoints()) {
+                Object instance = instantiateEntrypoint(classLoader, container, ep, ClientModInitializer.class);
                 createdEntrypoints.add(instance);
                 if (instance instanceof ClientModInitializer clientInitializer) {
                     clientInitializer.onInitializeClient();
@@ -399,6 +407,7 @@ public final class RuntimeModEngine {
                 }
             }
 
+            // 7. Bridge newly registered KeyBindings into GameOptions#allKeys
             newlyAddedKeys = RuntimeKeybindBridge.registerNewKeybindings(keybindSnapshot);
 
             LoadedHotMod loaded = new LoadedHotMod(freshInfo, classLoader, createdEntrypoints, newlyAddedKeys);
@@ -422,21 +431,9 @@ public final class RuntimeModEngine {
             log(LogLevel.SUCCESS, summary);
             return new InjectionResult(true, summary, needsWorldReload, false, retransformedCount);
 
-        } catch (NoSuchElementException nse) {
-            rollbackFailedLoad(mod.id(), mod.name(), classLoader, createdEntrypoints, keybindSnapshot);
-            routeToStandardMods(mod, mod.name() + " [Launch Metadata]");
-            String msg = mod.name() + " requires startup metadata — moved to /mods. Click Clean Exit to apply.";
-            log(LogLevel.WARN, msg);
-            return new InjectionResult(true, msg, false, true, 0);
         } catch (Throwable t) {
             rollbackFailedLoad(mod.id(), mod.name(), classLoader, createdEntrypoints, keybindSnapshot);
             Throwable root = t.getCause() != null ? t.getCause() : t;
-            if (root instanceof NoSuchElementException) {
-                routeToStandardMods(mod, mod.name() + " [Launch Metadata]");
-                String msg = mod.name() + " requires startup metadata — moved to /mods. Click Clean Exit to apply.";
-                log(LogLevel.WARN, msg);
-                return new InjectionResult(true, msg, false, true, 0);
-            }
             String errMsg = "Sandbox rolled back " + mod.name() + ": "
                 + root.getClass().getSimpleName() + ": " + root.getMessage();
             log(LogLevel.ERROR, errMsg);
@@ -445,6 +442,82 @@ public final class RuntimeModEngine {
             LOGGER.error("Rollback stacktrace for {}:\n{}", mod.id(), sw);
             return new InjectionResult(false, errMsg, false, false, 0);
         }
+    }
+
+    /**
+     * Instantiates either a standard Java entrypoint or a Kotlin entrypoint via
+     * KotlinAdapter#create(ModContainer, String, Class), with automatic fallback to
+     * Kotlin's static INSTANCE singleton field.
+     */
+    private <T> Object instantiateEntrypoint(
+        ClassLoader loader,
+        ModContainer modContainer,
+        ScannedModInfo.EntrypointSpec spec,
+        Class<T> targetInterface
+    ) throws Exception {
+        if (spec.isKotlin()) {
+            Object adapted = tryCreateViaKotlinAdapter(loader, modContainer, spec.value(), targetInterface);
+            if (adapted != null) {
+                return adapted;
+            }
+        }
+
+        String className = spec.value().contains("::")
+            ? spec.value().substring(0, spec.value().indexOf("::"))
+            : spec.value();
+        Class<?> clazz = Class.forName(className, true, loader);
+
+        // Kotlin object singletons expose a public static final INSTANCE field
+        try {
+            Field instanceField = clazz.getField("INSTANCE");
+            Object singleton = instanceField.get(null);
+            if (singleton != null) {
+                return singleton;
+            }
+        } catch (NoSuchFieldException ignored) {}
+
+        var ctor = clazz.getDeclaredConstructor();
+        ctor.setAccessible(true);
+        return ctor.newInstance();
+    }
+
+    private <T> Object tryCreateViaKotlinAdapter(
+        ClassLoader loader,
+        ModContainer modContainer,
+        String value,
+        Class<T> targetInterface
+    ) {
+        Class<?> adapterClass = resolveKotlinAdapterClass(loader);
+        if (adapterClass == null) {
+            return null;
+        }
+        try {
+            var ctor = adapterClass.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            Object adapter = ctor.newInstance();
+            Method createMethod = adapterClass.getMethod("create", ModContainer.class, String.class, Class.class);
+            Object result = createMethod.invoke(adapter, modContainer, value, targetInterface);
+            if (result != null) {
+                log(LogLevel.INFO, "Initialized Kotlin entrypoint '" + value + "' via " + adapterClass.getSimpleName() + ".");
+            }
+            return result;
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            log(LogLevel.WARN, "KotlinAdapter#create fallback for " + value + ": " + cause.getMessage());
+            return null;
+        }
+    }
+
+    private static Class<?> resolveKotlinAdapterClass(ClassLoader loader) {
+        for (String name : KOTLIN_ADAPTER_CLASSES) {
+            try {
+                return Class.forName(name, true, loader);
+            } catch (ClassNotFoundException ignored) {}
+            try {
+                return Class.forName(name, true, Thread.currentThread().getContextClassLoader());
+            } catch (ClassNotFoundException ignored) {}
+        }
+        return null;
     }
 
     private void routeToStandardMods(ScannedModInfo mod, String pendingLabel) {
@@ -578,11 +651,9 @@ public final class RuntimeModEngine {
         try {
             ScannedModInfo preScan = ModMetadataAnalyzer.analyze(sourceJar);
             boolean standardModeMixin = preScan.hasMixins() && ZeroFlagAgentAttacher.isStandardFallbackMode();
-            boolean missingKotlin = preScan.requiresKotlinAdapter() && !isKotlinAdapterAvailable();
             boolean routeToStandard = !toHotMods
                 || preScan.compatibility() == ModCompatibility.RESTART_REQUIRED
-                || standardModeMixin
-                || missingKotlin;
+                || standardModeMixin;
 
             Path destDir = routeToStandard ? standardModsDir : hotModsDir;
             Path destFile = destDir.resolve(fileName);
@@ -590,11 +661,6 @@ public final class RuntimeModEngine {
             lastDirectoryChangeMs = System.currentTimeMillis();
 
             ScannedModInfo imported = ModMetadataAnalyzer.analyze(destFile);
-            if (missingKotlin) {
-                pendingRestartMods.add(imported.name() + " [Kotlin]");
-                log(LogLevel.WARN, imported.name() + ": " + KOTLIN_RESTART_MSG);
-                return new InjectionResult(true, KOTLIN_RESTART_MSG, false, true);
-            }
             if (standardModeMixin) {
                 pendingRestartMods.add(imported.name() + " [Mixin]");
                 String msg = "Standard Mode: placed " + imported.name() + " in /mods. Click Clean Exit to apply.";
@@ -621,16 +687,6 @@ public final class RuntimeModEngine {
 
     public boolean triggerSingleplayerRejoin(MinecraftClient client) {
         return WorldReloadBridge.saveInjectAndRejoin(client, this, pendingWorldReloadMod);
-    }
-
-    private Object instantiateEntrypoint(ClassLoader loader, String entrypointSpec) throws Exception {
-        String className = entrypointSpec.contains("::")
-            ? entrypointSpec.substring(0, entrypointSpec.indexOf("::"))
-            : entrypointSpec;
-        Class<?> clazz = Class.forName(className, true, loader);
-        var ctor = clazz.getDeclaredConstructor();
-        ctor.setAccessible(true);
-        return ctor.newInstance();
     }
 
     private void invokeMethodIfPresent(Object instance, String methodName) throws Exception {

@@ -25,7 +25,9 @@ import java.util.zip.ZipFile;
 
 /**
  * Inspects any Fabric mod JAR (or .jar.disabled) to parse fabric.mod.json and
- * classify ModSwitcher 1.2 compatibility + Kotlin adapter requirements.
+ * classify ModSwitcher 1.2 compatibility. Kotlin mods (including mods declaring
+ * "adapter": "kotlin" or depending on fabric-language-kotlin / silk-all) are
+ * classified as LIVE_MIXIN so they stay in /hotmods and hot-swap live.
  */
 public final class ModMetadataAnalyzer {
 
@@ -130,10 +132,10 @@ public final class ModMetadataAnalyzer {
             String description = getString(root, "description", "No description provided.");
             String iconPath = extractIcon(root);
             Map<String, String> depends = extractDepends(root);
-            List<String> clientEntrypoints = extractEntrypoints(root, "client");
-            List<String> mainEntrypoints = extractEntrypoints(root, "main");
+            List<ScannedModInfo.EntrypointSpec> clientEntrypoints = extractEntrypoints(root, "client");
+            List<ScannedModInfo.EntrypointSpec> mainEntrypoints = extractEntrypoints(root, "main");
             List<String> mixins = extractMixins(root);
-            boolean requiresKotlin = detectKotlinAdapterRequirement(root, depends);
+            boolean requiresKotlin = detectKotlinAdapterRequirement(clientEntrypoints, mainEntrypoints, depends);
 
             ModCompatibility compatibility;
             String reason;
@@ -144,9 +146,11 @@ public final class ModMetadataAnalyzer {
             } else if (KNOWN_WORLD_RELOAD_MODS.contains(idLower)) {
                 compatibility = ModCompatibility.WORLD_RELOAD;
                 reason = "Registers inventory/recipe/world menus (" + id + "); Save & Apply Now supported";
-            } else if (KNOWN_LIVE_MIXIN_MODS.contains(idLower)) {
+            } else if (KNOWN_LIVE_MIXIN_MODS.contains(idLower) || requiresKotlin) {
                 compatibility = ModCompatibility.LIVE_MIXIN;
-                reason = "Verified live Mixin hot-swap (" + mixins.size() + " mixin config(s))";
+                reason = requiresKotlin
+                    ? "Live Kotlin + Mixin hot-swap (auto-loads fabric-language-kotlin)"
+                    : "Verified live Mixin hot-swap (" + mixins.size() + " mixin config(s))";
             } else {
                 String worldReloadHit = scanForWorldReloadHooks(zip);
                 if (worldReloadHit != null) {
@@ -199,25 +203,22 @@ public final class ModMetadataAnalyzer {
         }
     }
 
-    private static boolean detectKotlinAdapterRequirement(JsonObject root, Map<String, String> depends) {
-        if (depends.containsKey("fabric-language-kotlin")) {
+    private static boolean detectKotlinAdapterRequirement(
+        List<ScannedModInfo.EntrypointSpec> clientEntrypoints,
+        List<ScannedModInfo.EntrypointSpec> mainEntrypoints,
+        Map<String, String> depends
+    ) {
+        if (depends.containsKey("fabric-language-kotlin") || depends.containsKey("silk-all")) {
             return true;
         }
-        JsonElement epEl = Optional.ofNullable(root.get("entrypoints")).orElse(null);
-        if (epEl != null && epEl.isJsonObject()) {
-            JsonObject epObj = epEl.getAsJsonObject();
-            for (Map.Entry<String, JsonElement> entry : epObj.entrySet()) {
-                if (!entry.getValue().isJsonArray()) {
-                    continue;
-                }
-                for (JsonElement item : entry.getValue().getAsJsonArray()) {
-                    if (item.isJsonObject()) {
-                        String adapter = getString(item.getAsJsonObject(), "adapter", "");
-                        if ("kotlin".equalsIgnoreCase(adapter)) {
-                            return true;
-                        }
-                    }
-                }
+        for (ScannedModInfo.EntrypointSpec ep : clientEntrypoints) {
+            if (ep.isKotlin()) {
+                return true;
+            }
+        }
+        for (ScannedModInfo.EntrypointSpec ep : mainEntrypoints) {
+            if (ep.isKotlin()) {
+                return true;
             }
         }
         return false;
@@ -282,7 +283,7 @@ public final class ModMetadataAnalyzer {
         return Collections.unmodifiableMap(map);
     }
 
-    private static List<String> extractEntrypoints(JsonObject root, String key) {
+    private static List<ScannedModInfo.EntrypointSpec> extractEntrypoints(JsonObject root, String key) {
         JsonElement epRoot = Optional.ofNullable(root.get("entrypoints")).orElse(null);
         if (epRoot == null || !epRoot.isJsonObject()) {
             return Collections.emptyList();
@@ -291,15 +292,17 @@ public final class ModMetadataAnalyzer {
         if (arrEl == null || !arrEl.isJsonArray()) {
             return Collections.emptyList();
         }
-        List<String> list = new ArrayList<>();
+        List<ScannedModInfo.EntrypointSpec> list = new ArrayList<>();
         JsonArray arr = arrEl.getAsJsonArray();
         for (JsonElement el : arr) {
             if (el.isJsonPrimitive()) {
-                list.add(el.getAsString());
+                list.add(new ScannedModInfo.EntrypointSpec("default", el.getAsString()));
             } else if (el.isJsonObject()) {
-                String val = getString(el.getAsJsonObject(), "value", "");
+                JsonObject obj = el.getAsJsonObject();
+                String adapter = getString(obj, "adapter", "default");
+                String val = getString(obj, "value", "");
                 if (!val.isBlank()) {
-                    list.add(val);
+                    list.add(new ScannedModInfo.EntrypointSpec(adapter, val));
                 }
             }
         }

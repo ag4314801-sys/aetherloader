@@ -11,8 +11,8 @@ public record ScannedModInfo(
     String description,
     String iconPath,
     Map<String, String> depends,
-    List<String> clientEntrypoints,
-    List<String> mainEntrypoints,
+    List<EntrypointSpec> clientEntrypoints,
+    List<EntrypointSpec> mainEntrypoints,
     List<String> mixins,
     ModCompatibility compatibility,
     String compatibilityReason,
@@ -21,6 +21,12 @@ public record ScannedModInfo(
     long fileSizeBytes,
     boolean requiresKotlinAdapter
 ) {
+    public record EntrypointSpec(String adapter, String value) {
+        public boolean isKotlin() {
+            return "kotlin".equalsIgnoreCase(adapter);
+        }
+    }
+
     public String fileName() {
         return jarPath.getFileName().toString();
     }
@@ -31,5 +37,9 @@ public record ScannedModInfo(
 
     public boolean hasMixins() {
         return mixins != null && !mixins.isEmpty();
+    }
+
+    public boolean dependsOnSilk() {
+        return depends != null && (depends.containsKey("silk-all") || depends.containsKey("silk-core"));
     }
 }
