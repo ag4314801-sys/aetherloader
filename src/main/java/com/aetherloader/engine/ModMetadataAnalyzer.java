@@ -18,21 +18,17 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
  * Inspects any Fabric mod JAR (or .jar.disabled) to parse fabric.mod.json and
- * classify ModSwitcher 1.2 compatibility:
- *  - RESTART_REQUIRED: Hard-blocked early pre-launch / OpenGL / ASM core engine mods only.
- *  - WORLD_RELOAD: Mods adding items, blocks, recipes, commands, or world-join registries.
- *  - LIVE_MIXIN: Standard Mixin gameplay, rendering-tweak, and utility mods (hot-swapped live).
- *  - LIVE_COMPATIBLE: Pure-Java client utilities, HUDs, and event-driven mods.
+ * classify ModSwitcher 1.2 compatibility + Kotlin adapter requirements.
  */
 public final class ModMetadataAnalyzer {
 
-    // Hard-blocked early pre-launch / OpenGL / ASM core engine mods ONLY
     private static final Set<String> HARD_BLOCKED_CORE_MODS = Set.of(
         "sodium",
         "iris",
@@ -44,7 +40,6 @@ public final class ModMetadataAnalyzer {
         "immediatelyfast"
     );
 
-    // Known instant live-swappable Mixin mods
     private static final Set<String> KNOWN_LIVE_MIXIN_MODS = Set.of(
         "entityculling",
         "veinminer",
@@ -68,7 +63,6 @@ public final class ModMetadataAnalyzer {
         "journeymap"
     );
 
-    // Known world-reload mods (creative inventory items/blocks, recipes, or world-join registries)
     private static final Set<String> KNOWN_WORLD_RELOAD_MODS = Set.of(
         "jei",
         "roughlyenoughitems",
@@ -117,14 +111,16 @@ public final class ModMetadataAnalyzer {
                     "Missing fabric.mod.json descriptor",
                     jarPath,
                     enabled,
-                    fileSize
+                    fileSize,
+                    false
                 );
             }
 
             JsonObject root;
             try (InputStream in = zip.getInputStream(modJsonEntry);
                  InputStreamReader reader = new InputStreamReader(in, StandardCharsets.UTF_8)) {
-                root = JsonParser.parseReader(reader).getAsJsonObject();
+                JsonElement parsed = JsonParser.parseReader(reader);
+                root = (parsed != null && parsed.isJsonObject()) ? parsed.getAsJsonObject() : new JsonObject();
             }
 
             String id = getString(root, "id", fallbackId);
@@ -137,6 +133,7 @@ public final class ModMetadataAnalyzer {
             List<String> clientEntrypoints = extractEntrypoints(root, "client");
             List<String> mainEntrypoints = extractEntrypoints(root, "main");
             List<String> mixins = extractMixins(root);
+            boolean requiresKotlin = detectKotlinAdapterRequirement(root, depends);
 
             ModCompatibility compatibility;
             String reason;
@@ -178,7 +175,8 @@ public final class ModMetadataAnalyzer {
                 reason,
                 jarPath,
                 enabled,
-                fileSize
+                fileSize,
+                requiresKotlin
             );
         } catch (Exception e) {
             return new ScannedModInfo(
@@ -195,9 +193,34 @@ public final class ModMetadataAnalyzer {
                 "Archive read error: " + e.getClass().getSimpleName(),
                 jarPath,
                 enabled,
-                fileSize
+                fileSize,
+                false
             );
         }
+    }
+
+    private static boolean detectKotlinAdapterRequirement(JsonObject root, Map<String, String> depends) {
+        if (depends.containsKey("fabric-language-kotlin")) {
+            return true;
+        }
+        JsonElement epEl = Optional.ofNullable(root.get("entrypoints")).orElse(null);
+        if (epEl != null && epEl.isJsonObject()) {
+            JsonObject epObj = epEl.getAsJsonObject();
+            for (Map.Entry<String, JsonElement> entry : epObj.entrySet()) {
+                if (!entry.getValue().isJsonArray()) {
+                    continue;
+                }
+                for (JsonElement item : entry.getValue().getAsJsonArray()) {
+                    if (item.isJsonObject()) {
+                        String adapter = getString(item.getAsJsonObject(), "adapter", "");
+                        if ("kotlin".equalsIgnoreCase(adapter)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static String scanForWorldReloadHooks(ZipFile zip) {
@@ -223,10 +246,10 @@ public final class ModMetadataAnalyzer {
     }
 
     private static String extractIcon(JsonObject root) {
-        if (!root.has("icon") || root.get("icon").isJsonNull()) {
+        JsonElement icon = Optional.ofNullable(root.get("icon")).orElse(null);
+        if (icon == null || icon.isJsonNull()) {
             return null;
         }
-        JsonElement icon = root.get("icon");
         if (icon.isJsonPrimitive()) {
             return icon.getAsString();
         }
@@ -244,12 +267,12 @@ public final class ModMetadataAnalyzer {
     }
 
     private static Map<String, String> extractDepends(JsonObject root) {
-        if (!root.has("depends") || !root.get("depends").isJsonObject()) {
+        JsonElement depsEl = Optional.ofNullable(root.get("depends")).orElse(null);
+        if (depsEl == null || !depsEl.isJsonObject()) {
             return Collections.emptyMap();
         }
         Map<String, String> map = new LinkedHashMap<>();
-        JsonObject deps = root.getAsJsonObject("depends");
-        for (Map.Entry<String, JsonElement> entry : deps.entrySet()) {
+        for (Map.Entry<String, JsonElement> entry : depsEl.getAsJsonObject().entrySet()) {
             if (entry.getValue().isJsonPrimitive()) {
                 map.put(entry.getKey(), entry.getValue().getAsString());
             } else {
@@ -260,43 +283,55 @@ public final class ModMetadataAnalyzer {
     }
 
     private static List<String> extractEntrypoints(JsonObject root, String key) {
-        if (!root.has("entrypoints") || !root.get("entrypoints").isJsonObject()) {
+        JsonElement epRoot = Optional.ofNullable(root.get("entrypoints")).orElse(null);
+        if (epRoot == null || !epRoot.isJsonObject()) {
             return Collections.emptyList();
         }
-        JsonObject epObj = root.getAsJsonObject("entrypoints");
-        if (!epObj.has(key) || !epObj.get(key).isJsonArray()) {
+        JsonElement arrEl = Optional.ofNullable(epRoot.getAsJsonObject().get(key)).orElse(null);
+        if (arrEl == null || !arrEl.isJsonArray()) {
             return Collections.emptyList();
         }
         List<String> list = new ArrayList<>();
-        JsonArray arr = epObj.getAsJsonArray(key);
+        JsonArray arr = arrEl.getAsJsonArray();
         for (JsonElement el : arr) {
             if (el.isJsonPrimitive()) {
                 list.add(el.getAsString());
-            } else if (el.isJsonObject() && el.getAsJsonObject().has("value")) {
-                list.add(el.getAsJsonObject().get("value").getAsString());
+            } else if (el.isJsonObject()) {
+                String val = getString(el.getAsJsonObject(), "value", "");
+                if (!val.isBlank()) {
+                    list.add(val);
+                }
             }
         }
         return Collections.unmodifiableList(list);
     }
 
     private static List<String> extractMixins(JsonObject root) {
-        if (!root.has("mixins") || !root.get("mixins").isJsonArray()) {
+        JsonElement mixinsEl = Optional.ofNullable(root.get("mixins")).orElse(null);
+        if (mixinsEl == null || !mixinsEl.isJsonArray()) {
             return Collections.emptyList();
         }
         List<String> list = new ArrayList<>();
-        for (JsonElement el : root.getAsJsonArray("mixins")) {
+        for (JsonElement el : mixinsEl.getAsJsonArray()) {
             if (el.isJsonPrimitive()) {
                 list.add(el.getAsString());
-            } else if (el.isJsonObject() && el.getAsJsonObject().has("config")) {
-                list.add(el.getAsJsonObject().get("config").getAsString());
+            } else if (el.isJsonObject()) {
+                String cfg = getString(el.getAsJsonObject(), "config", "");
+                if (!cfg.isBlank()) {
+                    list.add(cfg);
+                }
             }
         }
         return Collections.unmodifiableList(list);
     }
 
     private static String getString(JsonObject obj, String key, String fallback) {
-        if (obj.has(key) && obj.get(key).isJsonPrimitive()) {
-            return obj.get(key).getAsString();
+        if (obj == null) {
+            return fallback;
+        }
+        JsonElement el = obj.get(key);
+        if (el != null && el.isJsonPrimitive()) {
+            return el.getAsString();
         }
         return fallback;
     }

@@ -1,17 +1,18 @@
 package com.aetherloader.agent;
 
 import com.aetherloader.engine.RuntimeModEngine;
+import net.bytebuddy.agent.ByteBuddyAgent;
 import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -23,21 +24,35 @@ import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
 
 /**
- * Automatically attaches JVM Instrumentation with zero manual launcher flags.
- * 1. Builds .minecraft/modswitcher/runtime-agent.jar containing LiveInstrumentAgent & ExternalAttachHelper.
- * 2. Tries ByteBuddyAgent.install() if present on classpath.
- * 3. Falls back to spawning a short-lived external Java subprocess that attaches via
- *    com.sun.tools.attach.VirtualMachine.attach(pid).loadAgent(agentJarPath), bypassing
- *    Java 21's in-process self-attach restriction cleanly.
+ * Automatically attaches JVM Instrumentation:
+ * 1. Prioritizes in-process ByteBuddyAgent.install() FIRST (succeeds immediately on
+ *    Android/MojoLauncher when -XX:+EnableDynamicAgentLoading is set, without spawning ProcessBuilder).
+ * 2. Only falls back to spawning the external ProcessBuilder (ExternalAttachHelper) if
+ *    ByteBuddyAgent.install() throws AND the OS is not Android.
+ * 3. If both fail, transitions cleanly to Standard Mode instead of staying in "Agent Pending".
  */
 public final class ZeroFlagAgentAttacher {
 
+    public enum AttachState {
+        PENDING,
+        ATTACHED,
+        STANDARD_FALLBACK
+    }
+
+    public static final String STANDARD_MODE_BANNER =
+        "Standard Mode (Add -javaagent or -XX:+EnableDynamicAgentLoading)";
+
     private static final Logger LOGGER = LoggerFactory.getLogger("ModSwitcher");
 
-    private static volatile String lastStatusMessage = "Not initialized";
-    private static volatile boolean attachAttempted = false;
+    private static volatile AttachState attachState = AttachState.PENDING;
+    private static volatile String lastFailureDetail = "";
 
     private ZeroFlagAgentAttacher() {}
+
+    public static boolean isAndroid() {
+        String vendor = System.getProperty("java.vendor", "").toLowerCase(Locale.ROOT);
+        return vendor.contains("android") || new File("/system/build.prop").exists();
+    }
 
     /**
      * Resolves the live Instrumentation handle across both KnotClassLoader and the JVM
@@ -45,6 +60,7 @@ public final class ZeroFlagAgentAttacher {
      */
     public static Instrumentation getInstrumentation() {
         if (LiveInstrumentAgent.INSTRUMENTATION != null) {
+            attachState = AttachState.ATTACHED;
             return LiveInstrumentAgent.INSTRUMENTATION;
         }
         try {
@@ -54,6 +70,7 @@ public final class ZeroFlagAgentAttacher {
             Object val = f.get(null);
             if (val instanceof Instrumentation inst) {
                 LiveInstrumentAgent.INSTRUMENTATION = inst;
+                attachState = AttachState.ATTACHED;
                 return inst;
             }
         } catch (Throwable ignored) {}
@@ -62,6 +79,17 @@ public final class ZeroFlagAgentAttacher {
 
     public static boolean isAttached() {
         return getInstrumentation() != null;
+    }
+
+    public static AttachState getAttachState() {
+        if (getInstrumentation() != null) {
+            return AttachState.ATTACHED;
+        }
+        return attachState;
+    }
+
+    public static boolean isStandardFallbackMode() {
+        return getAttachState() == AttachState.STANDARD_FALLBACK;
     }
 
     public static String getAttachMode() {
@@ -76,28 +104,61 @@ public final class ZeroFlagAgentAttacher {
         return LiveInstrumentAgent.ATTACH_MODE;
     }
 
+    public static String getSidebarBadgeText() {
+        return switch (getAttachState()) {
+            case ATTACHED -> "Zero-Flag Agent ON";
+            case STANDARD_FALLBACK -> "Standard Mode";
+            case PENDING -> "Agent Pending";
+        };
+    }
+
     public static String getStatusBanner() {
         Instrumentation inst = getInstrumentation();
         if (inst != null) {
             return "ACTIVE - Zero-Flag Attach Ready (" + getAttachMode()
                 + (inst.isRetransformClassesSupported() ? ", Retransform ON" : "") + ")";
         }
-        return "INACTIVE - " + lastStatusMessage;
+        if (attachState == AttachState.STANDARD_FALLBACK) {
+            return STANDARD_MODE_BANNER;
+        }
+        return "Attaching zero-flag JVM agent...";
+    }
+
+    public static String getLastFailureDetail() {
+        return lastFailureDetail;
     }
 
     public static synchronized boolean ensureAttached(RuntimeModEngine engine) {
         if (isAttached()) {
-            lastStatusMessage = "Instrumentation already active (" + getAttachMode() + ")";
+            attachState = AttachState.ATTACHED;
             return true;
         }
-        attachAttempted = true;
+        attachState = AttachState.PENDING;
 
-        // 1. Try ByteBuddyAgent.install() reflectively if available on classpath
-        if (tryByteBuddyAgent(engine)) {
-            return true;
+        // 1. Prioritize in-process ByteBuddyAgent.install() FIRST
+        try {
+            Instrumentation inst = ByteBuddyAgent.install();
+            if (inst != null) {
+                LiveInstrumentAgent.INSTRUMENTATION = inst;
+                LiveInstrumentAgent.ATTACH_MODE = "BYTEBUDDY_IN_PROCESS";
+                attachState = AttachState.ATTACHED;
+                log(engine, RuntimeModEngine.LogLevel.SUCCESS,
+                    "JVM Instrumentation ACTIVE in-process via ByteBuddyAgent.install() (retransformClasses ready).");
+                return true;
+            }
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            lastFailureDetail = "ByteBuddyAgent.install() failed: "
+                + cause.getClass().getSimpleName() + ": " + cause.getMessage();
+            log(engine, RuntimeModEngine.LogLevel.INFO, lastFailureDetail);
         }
 
-        // 2. Generate runtime-agent.jar and attach via external Java 21 subprocess
+        // 2. Skip external ProcessBuilder on Android (where /data/.../bin/java subprocesses are blocked)
+        if (isAndroid()) {
+            return enterStandardFallback(engine, "Android JVM detected; skipped external ProcessBuilder attach");
+        }
+
+        // 3. Desktop fallback: generate runtime-agent.jar and attach via external Java subprocess
         Path workDir = FabricLoader.getInstance().getGameDir().resolve("modswitcher");
         Path agentJar = workDir.resolve("runtime-agent.jar");
         Path markerFile = workDir.resolve("agent-status.txt");
@@ -106,44 +167,34 @@ public final class ZeroFlagAgentAttacher {
             Files.createDirectories(workDir);
             Files.deleteIfExists(markerFile);
             buildRuntimeAgentJar(agentJar);
-            if (engine != null) {
-                engine.log(RuntimeModEngine.LogLevel.INFO,
-                    "Generated runtime agent JAR at " + workDir.getFileName() + "/runtime-agent.jar");
-            }
+            log(engine, RuntimeModEngine.LogLevel.INFO,
+                "Generated runtime agent JAR at " + workDir.getFileName() + "/runtime-agent.jar");
         } catch (Exception e) {
-            lastStatusMessage = "Failed to build runtime-agent.jar: " + e.getMessage();
-            log(engine, RuntimeModEngine.LogLevel.ERROR, lastStatusMessage);
-            return false;
+            return enterStandardFallback(engine, "Failed to build runtime-agent.jar: " + e.getMessage());
         }
 
-        return spawnExternalAttachSubprocess(agentJar, markerFile, engine);
+        if (spawnExternalAttachSubprocess(agentJar, markerFile, engine)) {
+            attachState = AttachState.ATTACHED;
+            return true;
+        }
+
+        return enterStandardFallback(engine, lastFailureDetail);
     }
 
-    private static boolean tryByteBuddyAgent(RuntimeModEngine engine) {
-        try {
-            Class<?> bbClass = Class.forName("net.bytebuddy.agent.ByteBuddyAgent");
-            Method install = bbClass.getMethod("install");
-            Object result = install.invoke(null);
-            if (result instanceof Instrumentation inst) {
-                LiveInstrumentAgent.INSTRUMENTATION = inst;
-                LiveInstrumentAgent.ATTACH_MODE = "BYTEBUDDY";
-                lastStatusMessage = "Attached via ByteBuddyAgent";
-                log(engine, RuntimeModEngine.LogLevel.SUCCESS,
-                    "Zero-flag JVM Instrumentation attached via ByteBuddyAgent.");
-                return true;
-            }
-        } catch (Throwable ignored) {
-            // ByteBuddyAgent not present or self-attach blocked on Java 21 -> proceed to external helper
-        }
+    private static boolean enterStandardFallback(RuntimeModEngine engine, String reason) {
+        attachState = AttachState.STANDARD_FALLBACK;
+        lastFailureDetail = reason != null ? reason : "Restricted JVM blocked dynamic attach";
+        log(engine, RuntimeModEngine.LogLevel.WARN,
+            STANDARD_MODE_BANNER + " — Mixin mods will route cleanly to /mods with 1-click Clean Exit."
+                + (lastFailureDetail.isBlank() ? "" : " (" + lastFailureDetail + ")"));
         return false;
     }
 
     private static boolean spawnExternalAttachSubprocess(Path agentJar, Path markerFile, RuntimeModEngine engine) {
         String pid = String.valueOf(ProcessHandle.current().pid());
         Path javaBin = resolveJavaExecutable();
-        if (!Files.isRegularFile(javaBin)) {
-            lastStatusMessage = "Java executable not found at " + javaBin;
-            log(engine, RuntimeModEngine.LogLevel.ERROR, lastStatusMessage);
+        if (javaBin == null || !Files.isRegularFile(javaBin)) {
+            lastFailureDetail = "External Java binary unavailable on this JVM/launcher";
             return false;
         }
 
@@ -172,29 +223,25 @@ public final class ZeroFlagAgentAttacher {
                     output.append(line).append(' ');
                 }
             }
-            boolean finished = proc.waitFor(10, TimeUnit.SECONDS);
+            boolean finished = proc.waitFor(8, TimeUnit.SECONDS);
             if (!finished) {
                 proc.destroyForcibly();
-                lastStatusMessage = "External attach helper timed out after 10s.";
-                log(engine, RuntimeModEngine.LogLevel.ERROR, lastStatusMessage);
+                lastFailureDetail = "External attach helper timed out after 8s";
                 return false;
             }
 
             if (proc.exitValue() == 0 && isAttached()) {
-                lastStatusMessage = "Attached out-of-process to PID " + pid;
                 log(engine, RuntimeModEngine.LogLevel.SUCCESS,
                     "Zero-flag JVM Instrumentation ACTIVE (PID " + pid + ", retransformClasses ready).");
                 return true;
             }
 
             String outStr = output.toString().trim();
-            lastStatusMessage = "External attach failed (exit " + proc.exitValue() + "): "
-                + (outStr.isEmpty() ? "no output" : outStr);
-            log(engine, RuntimeModEngine.LogLevel.WARN, lastStatusMessage);
+            lastFailureDetail = "External attach blocked (exit " + proc.exitValue() + ")"
+                + (outStr.isEmpty() ? "" : ": " + outStr);
             return false;
-        } catch (Exception e) {
-            lastStatusMessage = "Subprocess attach error: " + e.getMessage();
-            log(engine, RuntimeModEngine.LogLevel.ERROR, lastStatusMessage);
+        } catch (Throwable t) {
+            lastFailureDetail = "Subprocess attach unavailable: " + t.getClass().getSimpleName() + ": " + t.getMessage();
             return false;
         }
     }
@@ -232,12 +279,16 @@ public final class ZeroFlagAgentAttacher {
 
     private static Path resolveJavaExecutable() {
         String javaHome = System.getProperty("java.home", "");
+        if (javaHome.isBlank()) {
+            return null;
+        }
         boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
         Path bin = Path.of(javaHome, "bin", windows ? "java.exe" : "java");
         if (Files.isRegularFile(bin)) {
             return bin;
         }
-        return Path.of(javaHome, "bin", windows ? "javaw.exe" : "java");
+        Path alt = Path.of(javaHome, "bin", windows ? "javaw.exe" : "java");
+        return Files.isRegularFile(alt) ? alt : null;
     }
 
     private static void log(RuntimeModEngine engine, RuntimeModEngine.LogLevel level, String msg) {
@@ -246,9 +297,5 @@ public final class ZeroFlagAgentAttacher {
         } else {
             LOGGER.info("[ModSwitcher] {}", msg);
         }
-    }
-
-    public static boolean wasAttachAttempted() {
-        return attachAttempted;
     }
 }

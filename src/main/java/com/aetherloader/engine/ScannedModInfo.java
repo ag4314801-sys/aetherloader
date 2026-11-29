@@ -18,7 +18,8 @@ public record ScannedModInfo(
     String compatibilityReason,
     Path jarPath,
     boolean enabled,
-    long fileSizeBytes
+    long fileSizeBytes,
+    boolean requiresKotlinAdapter
 ) {
     public String fileName() {
         return jarPath.getFileName().toString();
@@ -26,5 +27,9 @@ public record ScannedModInfo(
 
     public boolean canHotLoad() {
         return compatibility != ModCompatibility.RESTART_REQUIRED;
+    }
+
+    public boolean hasMixins() {
+        return mixins != null && !mixins.isEmpty();
     }
 }

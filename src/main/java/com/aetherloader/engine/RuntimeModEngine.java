@@ -1,8 +1,10 @@
 package com.aetherloader.engine;
 
+import com.aetherloader.agent.ZeroFlagAgentAttacher;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.ModContainer;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.option.KeyBinding;
 import org.slf4j.Logger;
@@ -28,6 +30,7 @@ import java.util.Comparator;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
@@ -35,12 +38,12 @@ import java.util.stream.Stream;
 
 /**
  * Standalone runtime Fabric mod & Mixin injection engine for ModSwitcher 1.2.
- * Manages .minecraft/hotmods, .minecraft/mods, and .minecraft/config, loads
- * LIVE_COMPATIBLE, LIVE_MIXIN, and WORLD_RELOAD Fabric mods with crash rollback,
- * weaves & retransforms Mixins live via LiveMixinInjector, bridges runtime
- * KeyBindings into GameOptions#allKeys, and restores clean vanilla bytecode on Toggle OFF.
+ * Uses null-safe Optional lookups throughout, verifies FabricLoader.isModLoaded("fabric-language-kotlin")
+ * before invoking Kotlin mod entrypoints, and routes Mixin mods cleanly to /mods in Standard Mode.
  */
 public final class RuntimeModEngine {
+
+    public static final String KOTLIN_RESTART_MSG = "Moved to /mods (Requires restart for Kotlin adapter)";
 
     private static final Logger LOGGER = LoggerFactory.getLogger("ModSwitcher");
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
@@ -151,7 +154,7 @@ public final class RuntimeModEngine {
     }
 
     public boolean isHotModLoaded(String modId) {
-        return activeHotMods.containsKey(modId);
+        return modId != null && activeHotMods.containsKey(modId);
     }
 
     public Map<String, LoadedHotMod> getActiveHotMods() {
@@ -177,6 +180,45 @@ public final class RuntimeModEngine {
             case ERROR -> LOGGER.error("[ModSwitcher] {}", message);
             case WARN -> LOGGER.warn("[ModSwitcher] {}", message);
             default -> LOGGER.info("[ModSwitcher] {}", message);
+        }
+    }
+
+    /**
+     * Null-safe ModContainer lookup using Optional#orElse(null).
+     */
+    public ModContainer findModContainer(String modId) {
+        if (modId == null || modId.isBlank()) {
+            return null;
+        }
+        return FabricLoader.getInstance().getModContainer(modId).orElse(null);
+    }
+
+    /**
+     * Verifies whether fabric-language-kotlin was already loaded at boot by FabricLoader.
+     */
+    public boolean isKotlinAdapterAvailable() {
+        return FabricLoader.getInstance().isModLoaded("fabric-language-kotlin");
+    }
+
+    public void ensureKotlinJarOnClasspath() {
+        for (Path dir : List.of(hotModsDir, standardModsDir)) {
+            if (!Files.isDirectory(dir)) {
+                continue;
+            }
+            try (Stream<Path> stream = Files.list(dir)) {
+                Path flkJar = stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String n = p.getFileName().toString().toLowerCase();
+                        return n.endsWith(".jar") && n.contains("fabric-language-kotlin");
+                    })
+                    .findFirst()
+                    .orElse(null);
+                if (flkJar != null) {
+                    mixinInjector.addJarToFabricClasspath(flkJar);
+                    return;
+                }
+            } catch (IOException ignored) {}
         }
     }
 
@@ -227,10 +269,6 @@ public final class RuntimeModEngine {
         return mods;
     }
 
-    /**
-     * Loads a mod at runtime. For WORLD_RELOAD mods while inside a singleplayer world,
-     * queues the mod for 1-click Save & Apply Now (and still injects immediately if not in a world).
-     */
     public synchronized InjectionResult loadHotMod(ScannedModInfo mod) {
         if (mod == null) {
             return new InjectionResult(false, "Invalid mod descriptor.", false, false);
@@ -238,16 +276,31 @@ public final class RuntimeModEngine {
         if (activeHotMods.containsKey(mod.id())) {
             return new InjectionResult(true, mod.name() + " is already active!", false, false);
         }
-        if (FabricLoader.getInstance().isModLoaded(mod.id())) {
+        if (findModContainer(mod.id()) != null) {
             String msg = mod.name() + " (" + mod.id() + ") is already loaded by Fabric Loader.";
             log(LogLevel.WARN, msg);
             return new InjectionResult(true, msg, false, false);
         }
         if (mod.compatibility() == ModCompatibility.RESTART_REQUIRED) {
-            pendingRestartMods.add(mod.name() + " (" + mod.version() + ")");
-            String msg = mod.name() + " is a core engine mod (" + mod.compatibilityReason() + "). Queued for next launch.";
+            routeToStandardMods(mod, mod.name() + " (" + mod.version() + ")");
+            String msg = mod.name() + " is a core engine mod. Moved to /mods — click Clean Exit to apply.";
             log(LogLevel.WARN, msg);
             return new InjectionResult(false, msg, false, true);
+        }
+
+        // Standard Mode fallback: route Mixin mods cleanly to /mods instead of failing mid-injection
+        if (mod.hasMixins() && ZeroFlagAgentAttacher.isStandardFallbackMode()) {
+            routeToStandardMods(mod, mod.name() + " [Mixin]");
+            String msg = "Standard Mode: moved " + mod.name() + " to /mods. Click Clean Exit to apply.";
+            log(LogLevel.WARN, msg);
+            return new InjectionResult(true, msg, false, true);
+        }
+
+        // Kotlin adapter guard: verify fabric-language-kotlin was loaded at boot before invoking entrypoints
+        if (mod.requiresKotlinAdapter() && !isKotlinAdapterAvailable()) {
+            routeToStandardMods(mod, mod.name() + " [Kotlin]");
+            log(LogLevel.WARN, mod.name() + ": " + KOTLIN_RESTART_MSG);
+            return new InjectionResult(true, KOTLIN_RESTART_MSG, false, true);
         }
 
         MinecraftClient client = MinecraftClient.getInstance();
@@ -261,9 +314,6 @@ public final class RuntimeModEngine {
         return loadHotModImmediate(mod);
     }
 
-    /**
-     * Immediately injects a mod (Mixins + entrypoints + KeyBindings) inside a crash-safe sandbox.
-     */
     public synchronized InjectionResult loadHotModImmediate(ScannedModInfo mod) {
         if (mod == null) {
             return new InjectionResult(false, "Invalid mod descriptor.", false, false);
@@ -272,7 +322,20 @@ public final class RuntimeModEngine {
             return new InjectionResult(true, mod.name() + " is already active!", false, false);
         }
 
-        // Ensure file ends with .jar
+        if (mod.hasMixins() && ZeroFlagAgentAttacher.isStandardFallbackMode()) {
+            routeToStandardMods(mod, mod.name() + " [Mixin]");
+            String msg = "Standard Mode: moved " + mod.name() + " to /mods. Click Clean Exit to apply.";
+            log(LogLevel.WARN, msg);
+            return new InjectionResult(true, msg, false, true);
+        }
+
+        // Kotlin adapter guard right before loading/invoking entrypoints
+        if (mod.requiresKotlinAdapter() && !isKotlinAdapterAvailable()) {
+            routeToStandardMods(mod, mod.name() + " [Kotlin]");
+            log(LogLevel.WARN, mod.name() + ": " + KOTLIN_RESTART_MSG);
+            return new InjectionResult(true, KOTLIN_RESTART_MSG, false, true);
+        }
+
         Path targetJar = mod.jarPath();
         if (!mod.enabled() && targetJar.getFileName().toString().endsWith(".jar.disabled")) {
             try {
@@ -295,17 +358,19 @@ public final class RuntimeModEngine {
 
         try {
             ScannedModInfo freshInfo = ModMetadataAnalyzer.analyze(targetJar);
+            if (freshInfo.requiresKotlinAdapter() && !isKotlinAdapterAvailable()) {
+                routeToStandardMods(freshInfo, freshInfo.name() + " [Kotlin]");
+                log(LogLevel.WARN, freshInfo.name() + ": " + KOTLIN_RESTART_MSG);
+                return new InjectionResult(true, KOTLIN_RESTART_MSG, false, true);
+            }
 
-            // 1. Add JAR to Fabric's active KnotClassLoader so Mixin & cross-mod dependencies resolve cleanly
             mixinInjector.addJarToFabricClasspath(targetJar);
 
-            // 2. If mod has Mixins, register configs and retransform loaded target classes live
-            if (!freshInfo.mixins().isEmpty()) {
+            if (freshInfo.hasMixins()) {
                 LiveMixinInjector.MixinInjectionHandle handle = mixinInjector.injectMixins(freshInfo);
                 retransformedCount = handle.retransformedCount();
             }
 
-            // 3. Create isolated URLClassLoader parented to Fabric's knot classloader
             ClassLoader knotParent = Thread.currentThread().getContextClassLoader();
             if (knotParent == null) {
                 knotParent = RuntimeModEngine.class.getClassLoader();
@@ -314,7 +379,6 @@ public final class RuntimeModEngine {
 
             log(LogLevel.INFO, "Injecting " + freshInfo.name() + " v" + freshInfo.version() + " (" + freshInfo.id() + ")...");
 
-            // 4. Invoke main entrypoints
             for (String epClassName : freshInfo.mainEntrypoints()) {
                 Object instance = instantiateEntrypoint(classLoader, epClassName);
                 createdEntrypoints.add(instance);
@@ -325,7 +389,6 @@ public final class RuntimeModEngine {
                 }
             }
 
-            // 5. Invoke client entrypoints
             for (String epClassName : freshInfo.clientEntrypoints()) {
                 Object instance = instantiateEntrypoint(classLoader, epClassName);
                 createdEntrypoints.add(instance);
@@ -336,7 +399,6 @@ public final class RuntimeModEngine {
                 }
             }
 
-            // 6. Bridge newly added KeyBindings into GameOptions#allKeys
             newlyAddedKeys = RuntimeKeybindBridge.registerNewKeybindings(keybindSnapshot);
 
             LoadedHotMod loaded = new LoadedHotMod(freshInfo, classLoader, createdEntrypoints, newlyAddedKeys);
@@ -351,7 +413,7 @@ public final class RuntimeModEngine {
             if (retransformedCount > 0) {
                 summary = "Hot-swapped " + freshInfo.name() + " (" + retransformedCount + " class"
                     + (retransformedCount == 1 ? "" : "es") + " retransformed live!)";
-            } else if (!freshInfo.mixins().isEmpty()) {
+            } else if (freshInfo.hasMixins()) {
                 summary = "Hot-swapped " + freshInfo.name() + " (" + freshInfo.mixins().size() + " mixin config(s) armed live!)";
             } else {
                 summary = freshInfo.name() + " active!"
@@ -360,10 +422,23 @@ public final class RuntimeModEngine {
             log(LogLevel.SUCCESS, summary);
             return new InjectionResult(true, summary, needsWorldReload, false, retransformedCount);
 
+        } catch (NoSuchElementException nse) {
+            rollbackFailedLoad(mod.id(), mod.name(), classLoader, createdEntrypoints, keybindSnapshot);
+            routeToStandardMods(mod, mod.name() + " [Launch Metadata]");
+            String msg = mod.name() + " requires startup metadata — moved to /mods. Click Clean Exit to apply.";
+            log(LogLevel.WARN, msg);
+            return new InjectionResult(true, msg, false, true, 0);
         } catch (Throwable t) {
             rollbackFailedLoad(mod.id(), mod.name(), classLoader, createdEntrypoints, keybindSnapshot);
+            Throwable root = t.getCause() != null ? t.getCause() : t;
+            if (root instanceof NoSuchElementException) {
+                routeToStandardMods(mod, mod.name() + " [Launch Metadata]");
+                String msg = mod.name() + " requires startup metadata — moved to /mods. Click Clean Exit to apply.";
+                log(LogLevel.WARN, msg);
+                return new InjectionResult(true, msg, false, true, 0);
+            }
             String errMsg = "Sandbox rolled back " + mod.name() + ": "
-                + t.getClass().getSimpleName() + ": " + t.getMessage();
+                + root.getClass().getSimpleName() + ": " + root.getMessage();
             log(LogLevel.ERROR, errMsg);
             StringWriter sw = new StringWriter();
             t.printStackTrace(new PrintWriter(sw));
@@ -372,10 +447,22 @@ public final class RuntimeModEngine {
         }
     }
 
-    /**
-     * Live Toggle OFF: invokes optional onShutdown(), removes Mixin configs and retransforms
-     * affected classes back to clean vanilla bytecode, removes runtime keybinds, and closes classloader.
-     */
+    private void routeToStandardMods(ScannedModInfo mod, String pendingLabel) {
+        try {
+            if (mod.jarPath() != null && Files.isRegularFile(mod.jarPath())) {
+                Path parent = mod.jarPath().getParent();
+                if (parent == null || !parent.toAbsolutePath().normalize().equals(standardModsDir.toAbsolutePath().normalize())) {
+                    Path target = standardModsDir.resolve(mod.jarPath().getFileName());
+                    Files.move(mod.jarPath(), target, StandardCopyOption.REPLACE_EXISTING);
+                    lastDirectoryChangeMs = System.currentTimeMillis();
+                }
+            }
+        } catch (IOException e) {
+            log(LogLevel.WARN, "Could not move " + mod.fileName() + " to /mods: " + e.getMessage());
+        }
+        pendingRestartMods.add(pendingLabel);
+    }
+
     public synchronized InjectionResult unloadHotMod(String modId) {
         LoadedHotMod loaded = activeHotMods.remove(modId);
         if (loaded == null) {
@@ -490,16 +577,33 @@ public final class RuntimeModEngine {
 
         try {
             ScannedModInfo preScan = ModMetadataAnalyzer.analyze(sourceJar);
-            boolean routeToStandard = !toHotMods || preScan.compatibility() == ModCompatibility.RESTART_REQUIRED;
+            boolean standardModeMixin = preScan.hasMixins() && ZeroFlagAgentAttacher.isStandardFallbackMode();
+            boolean missingKotlin = preScan.requiresKotlinAdapter() && !isKotlinAdapterAvailable();
+            boolean routeToStandard = !toHotMods
+                || preScan.compatibility() == ModCompatibility.RESTART_REQUIRED
+                || standardModeMixin
+                || missingKotlin;
+
             Path destDir = routeToStandard ? standardModsDir : hotModsDir;
             Path destFile = destDir.resolve(fileName);
             Files.copy(sourceJar, destFile, StandardCopyOption.REPLACE_EXISTING);
             lastDirectoryChangeMs = System.currentTimeMillis();
 
             ScannedModInfo imported = ModMetadataAnalyzer.analyze(destFile);
+            if (missingKotlin) {
+                pendingRestartMods.add(imported.name() + " [Kotlin]");
+                log(LogLevel.WARN, imported.name() + ": " + KOTLIN_RESTART_MSG);
+                return new InjectionResult(true, KOTLIN_RESTART_MSG, false, true);
+            }
+            if (standardModeMixin) {
+                pendingRestartMods.add(imported.name() + " [Mixin]");
+                String msg = "Standard Mode: placed " + imported.name() + " in /mods. Click Clean Exit to apply.";
+                log(LogLevel.WARN, msg);
+                return new InjectionResult(true, msg, false, true);
+            }
             if (routeToStandard) {
                 pendingRestartMods.add(imported.name() + " (" + imported.version() + ")");
-                String msg = "Imported " + imported.name() + " into /mods (core engine mod — restart required).";
+                String msg = "Imported " + imported.name() + " into /mods (restart required to apply).";
                 log(LogLevel.WARN, msg);
                 return new InjectionResult(true, msg, false, true);
             }

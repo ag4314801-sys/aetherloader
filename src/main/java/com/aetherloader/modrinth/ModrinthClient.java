@@ -1,5 +1,6 @@
 package com.aetherloader.modrinth;
 
+import com.aetherloader.agent.ZeroFlagAgentAttacher;
 import com.aetherloader.engine.ModCompatibility;
 import com.aetherloader.engine.ModMetadataAnalyzer;
 import com.aetherloader.engine.RuntimeModEngine;
@@ -8,7 +9,6 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
 
 import java.io.IOException;
@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -34,19 +35,19 @@ import java.util.function.Consumer;
 
 /**
  * Asynchronous Modrinth v2 REST API client targeting Minecraft 1.21.11 Fabric.
- * Supports searching, category filtering, automatic dependency resolution & live
- * dependency-ordered auto-injection (e.g. fabric-language-kotlin, yet_another_config_lib_v3,
- * cloth-config) before injecting the target mod.
+ * Uses null-safe Optional lookups throughout and routes Kotlin-adapter mods cleanly
+ * to /mods when fabric-language-kotlin was not loaded at boot.
  */
 public final class ModrinthClient {
 
     private static final String API_BASE = "https://api.modrinth.com/v2";
     private static final String TARGET_MC_VERSION = "1.21.11";
     private static final String USER_AGENT = "ModSwitcher/1.2.0 (minecraft-fabric-1.21.11)";
+    private static final String FLK_PROJECT_ID = "Ha28R6CL";
 
     private static final Map<String, String> KNOWN_MODRINTH_TO_FABRIC_ID = Map.of(
         "P7dR8mSH", "fabric-api",
-        "Ha28R6CL", "fabric-language-kotlin",
+        FLK_PROJECT_ID, "fabric-language-kotlin",
         "1eAoo2KR", "yet_another_config_lib_v3",
         "9s6osm5g", "cloth-config",
         "lhGA9TYQ", "architectury",
@@ -115,18 +116,33 @@ public final class ModrinthClient {
                     + "&index=relevance";
 
                 String body = getJson(url);
-                JsonObject root = JsonParser.parseString(body).getAsJsonObject();
-                JsonArray hits = root.getAsJsonArray("hits");
+                JsonObject root = parseJsonObject(body)
+                    .orElseThrow(() -> new IllegalStateException("Missing dependency or metadata"));
+                JsonArray hits = Optional.ofNullable(root.get("hits"))
+                    .filter(JsonElement::isJsonArray)
+                    .map(JsonElement::getAsJsonArray)
+                    .orElse(null);
+
                 List<ModrinthProject> results = new ArrayList<>();
                 if (hits != null) {
                     for (JsonElement el : hits) {
+                        if (el == null || !el.isJsonObject()) {
+                            continue;
+                        }
                         JsonObject o = el.getAsJsonObject();
                         List<String> cats = new ArrayList<>();
-                        if (o.has("categories") && o.get("categories").isJsonArray()) {
-                            for (JsonElement c : o.getAsJsonArray("categories")) {
-                                cats.add(c.getAsString());
+                        JsonElement catsEl = o.get("categories");
+                        if (catsEl != null && catsEl.isJsonArray()) {
+                            for (JsonElement c : catsEl.getAsJsonArray()) {
+                                if (c != null && c.isJsonPrimitive()) {
+                                    cats.add(c.getAsString());
+                                }
                             }
                         }
+                        long downloads = Optional.ofNullable(o.get("downloads"))
+                            .filter(JsonElement::isJsonPrimitive)
+                            .map(JsonElement::getAsLong)
+                            .orElse(0L);
                         results.add(new ModrinthProject(
                             str(o, "project_id", ""),
                             str(o, "slug", ""),
@@ -134,7 +150,7 @@ public final class ModrinthClient {
                             str(o, "author", "Unknown"),
                             str(o, "description", ""),
                             str(o, "icon_url", ""),
-                            o.has("downloads") ? o.get("downloads").getAsLong() : 0L,
+                            downloads,
                             cats,
                             str(o, "client_side", "unknown")
                         ));
@@ -147,10 +163,6 @@ public final class ModrinthClient {
         }, ioExecutor);
     }
 
-    /**
-     * Resolves required dependencies in dependency order, downloads & live-injects them first,
-     * then downloads and live-injects the requested mod.
-     */
     public CompletableFuture<RuntimeModEngine.InjectionResult> installAndApply(
         ModrinthProject project,
         RuntimeModEngine engine,
@@ -194,12 +206,15 @@ public final class ModrinthClient {
         List<String> injectedDependencies,
         Consumer<String> progress
     ) throws Exception {
+        if (projectId == null || projectId.isBlank()) {
+            throw new IllegalStateException("Missing dependency or metadata");
+        }
         if (!visitedProjects.add(projectId)) {
             return new RuntimeModEngine.InjectionResult(true, "Already processed " + displayName, false, false);
         }
 
         progress.accept("Resolving 1.21.11 Fabric build for " + displayName + "...");
-        JsonObject versionObj = fetchLatest12111Version(projectId);
+        JsonObject versionObj = fetchLatest12111Version(projectId).orElse(null);
         if (versionObj == null) {
             return new RuntimeModEngine.InjectionResult(
                 false,
@@ -209,9 +224,12 @@ public final class ModrinthClient {
             );
         }
 
-        // 1. Resolve & live-inject required dependencies FIRST (depth-first dependency order)
-        if (versionObj.has("dependencies") && versionObj.get("dependencies").isJsonArray()) {
-            for (JsonElement depEl : versionObj.getAsJsonArray("dependencies")) {
+        JsonElement depsEl = versionObj.get("dependencies");
+        if (depsEl != null && depsEl.isJsonArray()) {
+            for (JsonElement depEl : depsEl.getAsJsonArray()) {
+                if (depEl == null || !depEl.isJsonObject()) {
+                    continue;
+                }
                 JsonObject dep = depEl.getAsJsonObject();
                 String depType = str(dep, "dependency_type", "");
                 if (!"required".equalsIgnoreCase(depType)) {
@@ -237,13 +255,13 @@ public final class ModrinthClient {
             }
         }
 
-        // 2. Pick primary .jar file
-        JsonObject primaryFile = selectPrimaryJar(versionObj);
-        if (primaryFile == null) {
-            return new RuntimeModEngine.InjectionResult(false, "No downloadable JAR file found for " + displayName, false, false);
-        }
+        JsonObject primaryFile = selectPrimaryJar(versionObj)
+            .orElseThrow(() -> new IllegalStateException("Missing dependency or metadata"));
 
         String fileUrl = str(primaryFile, "url", "");
+        if (fileUrl.isBlank()) {
+            throw new IllegalStateException("Missing dependency or metadata");
+        }
         String fileName = str(primaryFile, "filename", displayName.replaceAll("[^a-zA-Z0-9._-]", "_") + ".jar");
         if (!fileName.endsWith(".jar")) {
             fileName += ".jar";
@@ -255,17 +273,53 @@ public final class ModrinthClient {
             downloadFile(fileUrl, tempFile);
             ScannedModInfo scanned = ModMetadataAnalyzer.analyze(tempFile);
 
-            if (FabricLoader.getInstance().isModLoaded(scanned.id()) || engine.isHotModLoaded(scanned.id())) {
+            if (engine.findModContainer(scanned.id()) != null || engine.isHotModLoaded(scanned.id())) {
                 Files.deleteIfExists(tempFile);
                 return new RuntimeModEngine.InjectionResult(true, scanned.name() + " is already active.", false, false);
             }
 
+            boolean isFlk = "fabric-language-kotlin".equalsIgnoreCase(scanned.id()) || FLK_PROJECT_ID.equals(projectId);
+            if (isFlk) {
+                Path destPath = engine.getStandardModsDir().resolve(fileName);
+                Files.move(tempFile, destPath, StandardCopyOption.REPLACE_EXISTING);
+                engine.getMixinInjector().addJarToFabricClasspath(destPath);
+                engine.log(RuntimeModEngine.LogLevel.SUCCESS,
+                    "Downloaded Fabric Language Kotlin into /mods and added to KnotClassLoader.");
+                return new RuntimeModEngine.InjectionResult(
+                    true,
+                    RuntimeModEngine.KOTLIN_RESTART_MSG,
+                    false,
+                    true
+                );
+            }
+
+            if (scanned.requiresKotlinAdapter()) {
+                if (!isProjectAlreadyInstalled(FLK_PROJECT_ID, engine) && !visitedProjects.contains(FLK_PROJECT_ID)) {
+                    progress.accept("Downloading Fabric Language Kotlin...");
+                    installRecursive(FLK_PROJECT_ID, "Fabric Language Kotlin", true, engine, false,
+                        visitedProjects, injectedDependencies, progress);
+                }
+                engine.ensureKotlinJarOnClasspath();
+                if (!engine.isKotlinAdapterAvailable()) {
+                    Path destPath = engine.getStandardModsDir().resolve(fileName);
+                    Files.move(tempFile, destPath, StandardCopyOption.REPLACE_EXISTING);
+                    engine.log(RuntimeModEngine.LogLevel.WARN, scanned.name() + ": " + RuntimeModEngine.KOTLIN_RESTART_MSG);
+                    return new RuntimeModEngine.InjectionResult(true, RuntimeModEngine.KOTLIN_RESTART_MSG, false, true);
+                }
+            }
+
             boolean isCore = scanned.compatibility() == ModCompatibility.RESTART_REQUIRED;
-            Path destDir = isCore ? engine.getStandardModsDir() : engine.getHotModsDir();
+            boolean standardModeMixin = scanned.hasMixins() && ZeroFlagAgentAttacher.isStandardFallbackMode();
+            Path destDir = (isCore || standardModeMixin) ? engine.getStandardModsDir() : engine.getHotModsDir();
             Path destPath = destDir.resolve(fileName);
             Files.move(tempFile, destPath, StandardCopyOption.REPLACE_EXISTING);
 
             ScannedModInfo installedInfo = ModMetadataAnalyzer.analyze(destPath);
+            if (standardModeMixin) {
+                String msg = "Standard Mode: saved " + installedInfo.name() + " to /mods. Click Clean Exit to apply.";
+                engine.log(RuntimeModEngine.LogLevel.WARN, msg);
+                return new RuntimeModEngine.InjectionResult(true, msg, false, true);
+            }
             if (isCore) {
                 engine.log(RuntimeModEngine.LogLevel.WARN,
                     "Installed " + installedInfo.name() + " into /mods (Core engine mod — restart required).");
@@ -301,17 +355,20 @@ public final class ModrinthClient {
 
     private boolean isProjectAlreadyInstalled(String depProjectId, RuntimeModEngine engine) {
         String mappedId = KNOWN_MODRINTH_TO_FABRIC_ID.get(depProjectId);
-        if (mappedId != null && (FabricLoader.getInstance().isModLoaded(mappedId) || engine.isHotModLoaded(mappedId))) {
+        if (mappedId != null && (engine.findModContainer(mappedId) != null || engine.isHotModLoaded(mappedId))) {
             return true;
         }
         try {
             String projJson = getJson(API_BASE + "/project/" + encode(depProjectId));
-            JsonObject proj = JsonParser.parseString(projJson).getAsJsonObject();
+            JsonObject proj = parseJsonObject(projJson).orElse(null);
+            if (proj == null) {
+                return false;
+            }
             String slug = str(proj, "slug", "").toLowerCase();
             if (!slug.isEmpty()) {
                 String alt = slug.replace('-', '_');
-                if (FabricLoader.getInstance().isModLoaded(slug)
-                    || FabricLoader.getInstance().isModLoaded(alt)
+                if (engine.findModContainer(slug) != null
+                    || engine.findModContainer(alt) != null
                     || engine.isHotModLoaded(slug)
                     || engine.isHotModLoaded(alt)) {
                     return true;
@@ -324,44 +381,65 @@ public final class ModrinthClient {
     private String fetchProjectTitle(String projectId) {
         try {
             String projJson = getJson(API_BASE + "/project/" + encode(projectId));
-            JsonObject proj = JsonParser.parseString(projJson).getAsJsonObject();
-            return str(proj, "title", projectId);
+            return parseJsonObject(projJson)
+                .map(obj -> str(obj, "title", projectId))
+                .orElse(projectId);
         } catch (Exception ignored) {
             return projectId;
         }
     }
 
-    private JsonObject fetchLatest12111Version(String projectId) throws IOException, InterruptedException {
+    private Optional<JsonObject> fetchLatest12111Version(String projectId) throws IOException, InterruptedException {
         String url = API_BASE + "/project/" + encode(projectId)
             + "/version?loaders=" + encode("[\"fabric\"]")
             + "&game_versions=" + encode("[\"" + TARGET_MC_VERSION + "\"]");
         String body = getJson(url);
-        JsonArray arr = JsonParser.parseString(body).getAsJsonArray();
-        if (arr == null || arr.isEmpty()) {
-            return null;
+        JsonElement parsed = JsonParser.parseString(body);
+        if (parsed == null || !parsed.isJsonArray()) {
+            return Optional.empty();
         }
-        return arr.get(0).getAsJsonObject();
+        JsonArray arr = parsed.getAsJsonArray();
+        if (arr.isEmpty() || !arr.get(0).isJsonObject()) {
+            return Optional.empty();
+        }
+        return Optional.of(arr.get(0).getAsJsonObject());
     }
 
-    private JsonObject selectPrimaryJar(JsonObject versionObj) {
-        if (!versionObj.has("files") || !versionObj.get("files").isJsonArray()) {
-            return null;
+    private Optional<JsonObject> selectPrimaryJar(JsonObject versionObj) {
+        JsonElement filesEl = versionObj.get("files");
+        if (filesEl == null || !filesEl.isJsonArray()) {
+            return Optional.empty();
         }
-        JsonArray files = versionObj.getAsJsonArray("files");
         JsonObject fallback = null;
-        for (JsonElement el : files) {
+        for (JsonElement el : filesEl.getAsJsonArray()) {
+            if (el == null || !el.isJsonObject()) {
+                continue;
+            }
             JsonObject f = el.getAsJsonObject();
             String fn = str(f, "filename", "");
             if (fn.endsWith(".jar")) {
-                if (f.has("primary") && f.get("primary").getAsBoolean()) {
-                    return f;
+                JsonElement primEl = f.get("primary");
+                if (primEl != null && primEl.isJsonPrimitive() && primEl.getAsBoolean()) {
+                    return Optional.of(f);
                 }
                 if (fallback == null) {
                     fallback = f;
                 }
             }
         }
-        return fallback;
+        return Optional.ofNullable(fallback);
+    }
+
+    private static Optional<JsonObject> parseJsonObject(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            JsonElement el = JsonParser.parseString(raw);
+            return (el != null && el.isJsonObject()) ? Optional.of(el.getAsJsonObject()) : Optional.empty();
+        } catch (Exception ignored) {
+            return Optional.empty();
+        }
     }
 
     private String getJson(String url) throws IOException, InterruptedException {
@@ -397,8 +475,12 @@ public final class ModrinthClient {
     }
 
     private static String str(JsonObject obj, String key, String fallback) {
-        if (obj.has(key) && obj.get(key).isJsonPrimitive()) {
-            return obj.get(key).getAsString();
+        if (obj == null) {
+            return fallback;
+        }
+        JsonElement el = obj.get(key);
+        if (el != null && el.isJsonPrimitive()) {
+            return el.getAsString();
         }
         return fallback;
     }
