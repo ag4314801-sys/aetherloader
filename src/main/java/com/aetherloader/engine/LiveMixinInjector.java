@@ -5,6 +5,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.MixinEnvironment;
@@ -24,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -33,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -41,44 +44,45 @@ import java.util.zip.ZipFile;
 /**
  * Live SpongePowered Mixin weaver and JVM class retransformer for ModSwitcher 1.2.
  *
- * - Adds mod JARs to Fabric's active KnotClassLoader / FabricLauncherBase URL path.
- * - Registers .mixins.json configs via Mixins.addConfiguration(...) and forces the active
- *   IMixinTransformer / MixinProcessor to select & prepare them at runtime.
- * - Extracts target Minecraft/Fabric classes from .mixins.json + refmap + mixin bytecode,
- *   captures clean original vanilla bytes, and calls Instrumentation#retransformClasses(...).
- * - On Live Toggle OFF, removes the mod's MixinConfig(s) and retransforms the affected
- *   classes back to their clean unpatched vanilla bytecode.
+ * - Zero heap bloat: ClassFileTransformer exits immediately for unrelated JVM classes and
+ *   only snapshots pristineClassBytes when liveWeaveInternalNames.contains(className).
+ * - Activates MixinConfigs via MixinProcessor#selectConfigs / prepareConfigs and promotes
+ *   pendingConfigs -> configs, clearing stale ClassInfo metadata cache for target classes.
+ * - Post-processes Mixin-transformed bytecode with LiveMixinTrampolineRewriter so added
+ *   handler$ methods and synthetic fields are extracted into companion trampoline classes,
+ *   bypassing JVM retransformClasses schema-change UnsupportedOperationException!
+ * - Supports live Toggle OFF by removing MixinConfigs and restoring pristine vanilla bytecode.
  */
 public final class LiveMixinInjector {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("ModSwitcher");
-    private static final Pattern INTERNAL_CLASS_PATTERN = Pattern.compile("(net/minecraft/[A-Za-z0-9_$/]+|com/mojang/[A-Za-z0-9_$/]+)");
+    private static final Pattern INTERNAL_CLASS_PATTERN =
+        Pattern.compile("(net/minecraft/[A-Za-z0-9_$/]+|com/mojang/[A-Za-z0-9_$/]+)");
 
     public record MixinInjectionHandle(
         String modId,
         List<String> configNames,
         List<Class<?>> retransformedClasses,
-        int retransformedCount
+        int retransformedCount,
+        int mutatedBytecodeCount
     ) {}
 
     private final RuntimeModEngine engine;
+    private final Path trampolineDir;
     private final Map<String, MixinInjectionHandle> activeMixinHandles = new ConcurrentHashMap<>();
     private final Map<String, byte[]> pristineClassBytes = new ConcurrentHashMap<>();
     private final Set<String> restoreVanillaInternalNames = ConcurrentHashMap.newKeySet();
     private final Set<String> liveWeaveInternalNames = ConcurrentHashMap.newKeySet();
+    private final AtomicInteger lastBatchMutatedCount = new AtomicInteger(0);
     private volatile boolean transformerInstalled = false;
 
     public LiveMixinInjector(RuntimeModEngine engine) {
         this.engine = engine;
+        this.trampolineDir = FabricLoader.getInstance().getGameDir().resolve("modswitcher").resolve("trampolines");
     }
 
-    /**
-     * Appends a mod JAR onto Fabric's active KnotClassLoader / FabricLauncherBase classpath
-     * so SpongePowered Mixin and Fabric entrypoints can resolve classes, .mixins.json, and refmaps.
-     */
     public boolean addJarToFabricClasspath(Path jarPath) {
         try {
-            // 1. Try FabricLauncherBase.getLauncher().addToClassPath(Path)
             try {
                 Class<?> launcherBase = Class.forName("net.fabricmc.loader.impl.launch.FabricLauncherBase");
                 Object launcher = launcherBase.getMethod("getLauncher").invoke(null);
@@ -99,7 +103,6 @@ public final class LiveMixinInjector {
                 } catch (Throwable ignored2) {}
             }
 
-            // 2. Fallback: reflective addURL(URL) on KnotClassLoader / URLClassLoader
             URL jarUrl = jarPath.toUri().toURL();
             ClassLoader cl = Thread.currentThread().getContextClassLoader();
             while (cl != null) {
@@ -122,24 +125,16 @@ public final class LiveMixinInjector {
         return false;
     }
 
-    /**
-     * Registers all .mixins.json configs declared by {@code mod} and retransforms their
-     * already-loaded Minecraft/Fabric target classes live.
-     */
     public MixinInjectionHandle injectMixins(ScannedModInfo mod) {
         if (mod.mixins().isEmpty()) {
-            return new MixinInjectionHandle(mod.id(), Collections.emptyList(), Collections.emptyList(), 0);
+            return new MixinInjectionHandle(mod.id(), Collections.emptyList(), Collections.emptyList(), 0, 0);
         }
 
         Instrumentation inst = ZeroFlagAgentAttacher.getInstrumentation();
         if (inst == null) {
-            ZeroFlagAgentAttacher.ensureAttached(engine);
-            inst = ZeroFlagAgentAttacher.getInstrumentation();
-        }
-        if (inst == null) {
             engine.log(RuntimeModEngine.LogLevel.WARN,
                 "Instrumentation unavailable; Mixin configs for " + mod.name() + " could not be retransformed live.");
-            return new MixinInjectionHandle(mod.id(), Collections.emptyList(), Collections.emptyList(), 0);
+            return new MixinInjectionHandle(mod.id(), Collections.emptyList(), Collections.emptyList(), 0, 0);
         }
 
         ensureTransformerInstalled(inst);
@@ -148,7 +143,6 @@ public final class LiveMixinInjector {
         List<String> registeredConfigs = new ArrayList<>();
         Set<String> candidateTargets = new LinkedHashSet<>();
 
-        // 1. Parse each .mixins.json inside the JAR to collect target class names
         for (String configName : mod.mixins()) {
             candidateTargets.addAll(extractTargetClassesFromJar(mod.jarPath(), configName));
             try {
@@ -162,12 +156,15 @@ public final class LiveMixinInjector {
             }
         }
 
-        // 2. Force SpongePowered Mixin's active IMixinTransformer to select & prepare new configs
-        forceMixinProcessorSelectConfigs();
+        // Clear stale ClassInfo cache for target classes & activate MixinConfigs on MixinProcessor
+        for (String dotted : candidateTargets) {
+            resetStaleClassInfo(dotted.replace('.', '/'), dotted);
+        }
+        forceMixinProcessorActivateConfigs(new HashSet<>(registeredConfigs));
 
-        // 3. Match candidate target classes against currently loaded JVM classes
         List<Class<?>> toRetransform = matchLoadedModifiableClasses(inst, candidateTargets);
         List<Class<?>> retransformed = new ArrayList<>();
+        lastBatchMutatedCount.set(0);
 
         if (!toRetransform.isEmpty()) {
             for (Class<?> clazz : toRetransform) {
@@ -176,21 +173,14 @@ public final class LiveMixinInjector {
                 liveWeaveInternalNames.add(internalName);
             }
             try {
-                Class<?>[] batch = toRetransform.toArray(new Class<?>[0]);
-                inst.retransformClasses(batch);
-                Collections.addAll(retransformed, batch);
-                engine.log(RuntimeModEngine.LogLevel.SUCCESS,
-                    "Retransformed " + retransformed.size() + " class(es) live for " + mod.name() + ".");
-            } catch (Throwable t) {
-                engine.log(RuntimeModEngine.LogLevel.WARN,
-                    "Batch retransform failed for " + mod.name() + " (" + t.getMessage() + "); retrying per-class...");
                 for (Class<?> clazz : toRetransform) {
                     try {
                         inst.retransformClasses(clazz);
                         retransformed.add(clazz);
                     } catch (Throwable perClassErr) {
-                        engine.log(RuntimeModEngine.LogLevel.WARN,
-                            "Skipped unmodifiable class " + clazz.getSimpleName() + ": " + perClassErr.getMessage());
+                        engine.log(RuntimeModEngine.LogLevel.ERROR,
+                            "Retransform failed for " + clazz.getSimpleName() + ": "
+                                + perClassErr.getClass().getSimpleName() + ": " + perClassErr.getMessage());
                     }
                 }
             } finally {
@@ -200,20 +190,24 @@ public final class LiveMixinInjector {
             }
         }
 
+        int mutated = lastBatchMutatedCount.get();
+        if (!retransformed.isEmpty()) {
+            engine.log(RuntimeModEngine.LogLevel.SUCCESS,
+                "Retransformed " + retransformed.size() + " class(es) for " + mod.name()
+                    + " (" + mutated + " bytecode-patched live).");
+        }
+
         MixinInjectionHandle handle = new MixinInjectionHandle(
             mod.id(),
             List.copyOf(registeredConfigs),
             List.copyOf(retransformed),
-            retransformed.size()
+            retransformed.size(),
+            mutated
         );
         activeMixinHandles.put(mod.id(), handle);
         return handle;
     }
 
-    /**
-     * Live Toggle OFF: removes the mod's MixinConfig(s) from SpongePowered Mixin and
-     * retransforms affected classes back to their clean unpatched vanilla bytecode.
-     */
     public int unloadMixins(String modId) {
         MixinInjectionHandle handle = activeMixinHandles.remove(modId);
         if (handle == null) {
@@ -243,6 +237,7 @@ public final class LiveMixinInjector {
                     "Could not restore vanilla bytecode for " + clazz.getSimpleName() + ": " + t.getMessage());
             } finally {
                 restoreVanillaInternalNames.remove(internalName);
+                pristineClassBytes.remove(internalName);
             }
         }
 
@@ -261,6 +256,7 @@ public final class LiveMixinInjector {
             if (transformerInstalled) {
                 return;
             }
+            final LiveMixinInjector self = this;
             inst.addTransformer(new ClassFileTransformer() {
                 @Override
                 public byte[] transform(
@@ -273,38 +269,153 @@ public final class LiveMixinInjector {
                     if (className == null || classfileBuffer == null) {
                         return null;
                     }
-                    // Capture pristine pre-injection bytecode on first touch
-                    pristineClassBytes.putIfAbsent(className, classfileBuffer.clone());
 
-                    // Live Toggle OFF -> restore clean vanilla bytecode
-                    if (restoreVanillaInternalNames.contains(className)) {
+                    // Strict fast-path exit: ZERO clones or allocations for unrelated classes
+                    boolean restoring = restoreVanillaInternalNames.contains(className);
+                    boolean weaving = liveWeaveInternalNames.contains(className);
+                    if (!restoring && !weaving) {
+                        return null;
+                    }
+
+                    if (restoring) {
                         byte[] pristine = pristineClassBytes.get(className);
                         return pristine != null ? pristine : null;
                     }
 
-                    // Live Toggle ON -> delegate through SpongePowered Mixin's active IMixinTransformer
-                    if (liveWeaveInternalNames.contains(className)) {
-                        try {
-                            Object transformer = MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
-                            if (transformer instanceof IMixinTransformer mixinTransformer) {
-                                String dotted = className.replace('/', '.');
-                                byte[] transformed = mixinTransformer.transformClassBytes(dotted, dotted, classfileBuffer);
-                                if (transformed != null) {
-                                    return transformed;
+                    // Snapshot pristine original bytes ONLY for actively targeted classes
+                    byte[] pristine = pristineClassBytes.computeIfAbsent(className, k -> classfileBuffer.clone());
+
+                    try {
+                        MixinEnvironment env = MixinEnvironment.getCurrentEnvironment();
+                        Object activeTransformer = env.getActiveTransformer();
+                        if (!(activeTransformer instanceof IMixinTransformer mixinTransformer)) {
+                            return null;
+                        }
+
+                        String dotted = className.replace('/', '.');
+                        byte[] transformed = mixinTransformer.transformClassBytes(dotted, dotted, classfileBuffer);
+                        boolean changed = isBytecodeMutated(classfileBuffer, transformed);
+
+                        if (!changed) {
+                            resetStaleClassInfo(className, dotted);
+                            byte[] retry = invokeInternalTransformClass(activeTransformer, env, dotted, classfileBuffer);
+                            if (isBytecodeMutated(classfileBuffer, retry)) {
+                                transformed = retry;
+                                changed = true;
+                            } else {
+                                byte[] retry2 = mixinTransformer.transformClassBytes(dotted, dotted, classfileBuffer);
+                                if (isBytecodeMutated(classfileBuffer, retry2)) {
+                                    transformed = retry2;
+                                    changed = true;
                                 }
                             }
-                        } catch (Throwable t) {
-                            LOGGER.warn("[ModSwitcher] Mixin transform failed for {}: {}", className, t.getMessage());
                         }
+
+                        String simple = className.contains("/")
+                            ? className.substring(className.lastIndexOf('/') + 1)
+                            : className;
+
+                        if (!changed) {
+                            engine.log(RuntimeModEngine.LogLevel.INFO,
+                                "Retransformed " + simple + " (no Mixin delta: " + classfileBuffer.length + " B)");
+                            return null;
+                        }
+
+                        // Bypass JVM retransformClasses schema-change limit via ASM trampoline extraction
+                        LiveMixinTrampolineRewriter.RewriteResult rewritten =
+                            LiveMixinTrampolineRewriter.rewriteIfSchemaChanged(
+                                pristine,
+                                transformed,
+                                loader,
+                                trampolineDir,
+                                self,
+                                engine
+                            );
+
+                        byte[] finalBytes = rewritten.retransformedTargetBytes();
+                        lastBatchMutatedCount.incrementAndGet();
+                        int delta = finalBytes.length - classfileBuffer.length;
+                        engine.log(RuntimeModEngine.LogLevel.SUCCESS,
+                            "Weaved Mixin into " + simple + " (" + classfileBuffer.length
+                                + " -> " + finalBytes.length + " B, " + (delta >= 0 ? "+" : "") + delta + " B"
+                                + (rewritten.trampolineClassName() != null
+                                    ? ", trampoline +" + rewritten.movedMethods() + "m/" + rewritten.movedFields() + "f"
+                                    : "")
+                                + ")");
+                        return finalBytes;
+                    } catch (Throwable t) {
+                        engine.log(RuntimeModEngine.LogLevel.ERROR,
+                            "Mixin transform error on " + className + ": "
+                                + t.getClass().getSimpleName() + ": " + t.getMessage());
+                        LOGGER.warn("[ModSwitcher] Mixin transform failed for {}", className, t);
+                        return null;
                     }
-                    return null;
                 }
             }, true);
             transformerInstalled = true;
         }
     }
 
-    private void forceMixinProcessorSelectConfigs() {
+    private static boolean isBytecodeMutated(byte[] original, byte[] transformed) {
+        if (transformed == null || transformed == original) {
+            return false;
+        }
+        return transformed.length != original.length || !Arrays.equals(original, transformed);
+    }
+
+    private static void resetStaleClassInfo(String internalName, String dottedName) {
+        try {
+            Class<?> classInfoClass = Class.forName("org.spongepowered.asm.mixin.transformer.ClassInfo");
+            try {
+                Method fromCache = classInfoClass.getDeclaredMethod("fromCache", String.class);
+                fromCache.setAccessible(true);
+                Object ci = fromCache.invoke(null, internalName);
+                if (ci == null) {
+                    ci = fromCache.invoke(null, dottedName);
+                }
+                if (ci != null) {
+                    Method reset = findDeclaredMethod(ci.getClass(), "reset");
+                    if (reset != null) {
+                        reset.setAccessible(true);
+                        reset.invoke(ci);
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            Field cacheField = findDeclaredField(classInfoClass, "cache");
+            if (cacheField != null) {
+                cacheField.setAccessible(true);
+                Object cacheObj = cacheField.get(null);
+                if (cacheObj instanceof Map<?, ?> map) {
+                    map.remove(internalName);
+                    map.remove(dottedName);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static byte[] invokeInternalTransformClass(
+        Object transformer,
+        MixinEnvironment env,
+        String dottedName,
+        byte[] classfileBuffer
+    ) {
+        try {
+            Method m = findDeclaredMethod(transformer.getClass(), "transformClass",
+                MixinEnvironment.class, String.class, byte[].class);
+            if (m != null) {
+                m.setAccessible(true);
+                Object res = m.invoke(transformer, env, dottedName, classfileBuffer);
+                if (res instanceof byte[] bytes) {
+                    return bytes;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void forceMixinProcessorActivateConfigs(Set<String> targetConfigNames) {
         try {
             MixinEnvironment env = MixinEnvironment.getCurrentEnvironment();
             Object transformer = env.getActiveTransformer();
@@ -321,19 +432,20 @@ public final class LiveMixinInjector {
                 return;
             }
 
-            // Invoke selectConfigs(MixinEnvironment) and prepareConfigs(MixinEnvironment, Extensions)
-            for (Method m : processor.getClass().getDeclaredMethods()) {
-                if ("selectConfigs".equals(m.getName()) && m.getParameterCount() == 1) {
-                    m.setAccessible(true);
-                    m.invoke(processor, env);
-                }
-            }
             Field extField = findDeclaredField(processor.getClass(), "extensions");
             Object extensions = null;
             if (extField != null) {
                 extField.setAccessible(true);
                 extensions = extField.get(processor);
             }
+
+            for (Method m : processor.getClass().getDeclaredMethods()) {
+                if ("selectConfigs".equals(m.getName()) && m.getParameterCount() == 1) {
+                    m.setAccessible(true);
+                    m.invoke(processor, env);
+                }
+            }
+
             for (Method m : processor.getClass().getDeclaredMethods()) {
                 if ("prepareConfigs".equals(m.getName())) {
                     m.setAccessible(true);
@@ -344,18 +456,70 @@ public final class LiveMixinInjector {
                     }
                 }
             }
+
+            Field pendingField = findDeclaredField(processor.getClass(), "pendingConfigs");
+            Field activeField = findDeclaredField(processor.getClass(), "configs");
+            if (pendingField != null && activeField != null) {
+                pendingField.setAccessible(true);
+                activeField.setAccessible(true);
+                Object pendingObj = pendingField.get(processor);
+                Object activeObj = activeField.get(processor);
+                if (pendingObj instanceof Collection<?> pendingCol && activeObj instanceof Collection<?> activeCol) {
+                    Collection<Object> activeMutable = (Collection<Object>) activeCol;
+                    Iterator<?> it = pendingCol.iterator();
+                    while (it.hasNext()) {
+                        Object cfg = it.next();
+                        String cfgName = extractConfigName(cfg);
+                        if (cfgName != null && targetConfigNames.contains(cfgName)) {
+                            invokeConfigLifecycle(cfg, extensions);
+                            it.remove();
+                            if (!activeMutable.contains(cfg)) {
+                                activeMutable.add(cfg);
+                            }
+                            engine.log(RuntimeModEngine.LogLevel.INFO,
+                                "Promoted MixinConfig '" + cfgName + "' into active processor configs.");
+                        }
+                    }
+                }
+            }
         } catch (Throwable t) {
-            LOGGER.debug("[ModSwitcher] MixinProcessor refresh note: {}", t.getMessage());
+            LOGGER.debug("[ModSwitcher] MixinProcessor activation note: {}", t.getMessage());
         }
     }
 
-    @SuppressWarnings("unchecked")
+    private static void invokeConfigLifecycle(Object mixinConfig, Object extensions) {
+        if (mixinConfig == null) {
+            return;
+        }
+        try {
+            Method onSelect = findDeclaredMethod(mixinConfig.getClass(), "onSelect");
+            if (onSelect != null) {
+                onSelect.setAccessible(true);
+                onSelect.invoke(mixinConfig);
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            for (Method m : mixinConfig.getClass().getDeclaredMethods()) {
+                if ("prepare".equals(m.getName())) {
+                    m.setAccessible(true);
+                    if (m.getParameterCount() == 1 && extensions != null) {
+                        m.invoke(mixinConfig, extensions);
+                        return;
+                    } else if (m.getParameterCount() == 0) {
+                        m.invoke(mixinConfig);
+                        return;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void removeConfigsFromMixinProcessor(Set<String> configNames) {
         if (configNames.isEmpty()) {
             return;
         }
         try {
-            // Remove from Mixins.getConfigs()
             Set<Config> globalConfigs = Mixins.getConfigs();
             if (globalConfigs != null) {
                 globalConfigs.removeIf(cfg -> configNames.contains(cfg.getName()));
@@ -411,10 +575,6 @@ public final class LiveMixinInjector {
         }
     }
 
-    /**
-     * Parses a .mixins.json descriptor (package, mixins, client, refmap) and scans the
-     * declared mixin .class entries for target Minecraft/Fabric class names.
-     */
     private Set<String> extractTargetClassesFromJar(Path jarPath, String mixinConfigName) {
         Set<String> targets = new LinkedHashSet<>();
         try (ZipFile zip = new ZipFile(jarPath.toFile())) {
@@ -425,45 +585,49 @@ public final class LiveMixinInjector {
             JsonObject root;
             try (InputStream in = zip.getInputStream(cfgEntry);
                  InputStreamReader r = new InputStreamReader(in, StandardCharsets.UTF_8)) {
-                root = JsonParser.parseReader(r).getAsJsonObject();
+                JsonElement parsed = JsonParser.parseReader(r);
+                if (parsed == null || !parsed.isJsonObject()) {
+                    return targets;
+                }
+                root = parsed.getAsJsonObject();
             }
 
-            String pkg = root.has("package") ? root.get("package").getAsString().replace('.', '/') : "";
+            String pkg = root.has("package") && root.get("package").isJsonPrimitive()
+                ? root.get("package").getAsString().replace('.', '/')
+                : "";
+
+            List<String> explicitTargets = new ArrayList<>();
+            collectStringArray(root, "target", explicitTargets);
+            collectStringArray(root, "targets", explicitTargets);
+            for (String t : explicitTargets) {
+                targets.add(t.replace('/', '.'));
+            }
+
             List<String> mixinClasses = new ArrayList<>();
             collectStringArray(root, "mixins", mixinClasses);
             collectStringArray(root, "client", mixinClasses);
 
-            // 1. Inspect refmap if present (maps mixin class -> intermediary target class names)
             if (root.has("refmap") && root.get("refmap").isJsonPrimitive()) {
                 String refmapName = root.get("refmap").getAsString();
                 ZipEntry refEntry = zip.getEntry(refmapName);
                 if (refEntry != null) {
                     try (InputStream in = zip.getInputStream(refEntry);
                          InputStreamReader r = new InputStreamReader(in, StandardCharsets.UTF_8)) {
-                        JsonObject refJson = JsonParser.parseReader(r).getAsJsonObject();
-                        collectTargetsFromRefmap(refJson, targets);
+                        JsonElement refEl = JsonParser.parseReader(r);
+                        if (refEl != null && refEl.isJsonObject()) {
+                            collectTargetsFromRefmap(refEl.getAsJsonObject(), targets);
+                        }
                     } catch (Exception ignored) {}
                 }
             }
 
-            // 2. Scan each declared mixin .class file's constant pool for net/minecraft/... targets
             for (String relMixin : mixinClasses) {
                 String entryName = (pkg.isEmpty() ? "" : pkg + "/") + relMixin.replace('.', '/') + ".class";
                 ZipEntry classEntry = zip.getEntry(entryName);
                 if (classEntry == null) {
                     continue;
                 }
-                try (InputStream in = zip.getInputStream(classEntry)) {
-                    byte[] bytes = in.readNBytes(65536);
-                    String raw = new String(bytes, StandardCharsets.ISO_8859_1);
-                    Matcher matcher = INTERNAL_CLASS_PATTERN.matcher(raw);
-                    while (matcher.find()) {
-                        String candidate = matcher.group(1).replace('/', '.');
-                        if (!candidate.contains("$$")) {
-                            targets.add(candidate);
-                        }
-                    }
-                } catch (IOException ignored) {}
+                scanSingleMixinClassTargets(zip, classEntry, targets);
             }
         } catch (Exception e) {
             LOGGER.debug("[ModSwitcher] Target scan warning for {}: {}", mixinConfigName, e.getMessage());
@@ -471,12 +635,26 @@ public final class LiveMixinInjector {
         return targets;
     }
 
+    private static void scanSingleMixinClassTargets(ZipFile zip, ZipEntry classEntry, Set<String> out) {
+        try (InputStream in = zip.getInputStream(classEntry)) {
+            byte[] bytes = in.readNBytes(49152);
+            String raw = new String(bytes, StandardCharsets.ISO_8859_1);
+            Matcher matcher = INTERNAL_CLASS_PATTERN.matcher(raw);
+            while (matcher.find()) {
+                String candidate = matcher.group(1).replace('/', '.');
+                if (!candidate.contains("$$")) {
+                    out.add(candidate);
+                }
+            }
+        } catch (IOException ignored) {}
+    }
+
     private static void collectTargetsFromRefmap(JsonObject refJson, Set<String> out) {
-        if (!refJson.has("mappings") || !refJson.get("mappings").isJsonObject()) {
+        JsonElement mappingsEl = refJson.get("mappings");
+        if (mappingsEl == null || !mappingsEl.isJsonObject()) {
             return;
         }
-        JsonObject mappings = refJson.getAsJsonObject("mappings");
-        for (Map.Entry<String, JsonElement> mixinEntry : mappings.entrySet()) {
+        for (Map.Entry<String, JsonElement> mixinEntry : mappingsEl.getAsJsonObject().entrySet()) {
             if (!mixinEntry.getValue().isJsonObject()) {
                 continue;
             }
@@ -485,7 +663,6 @@ public final class LiveMixinInjector {
                     continue;
                 }
                 String mapped = ref.getValue().getAsString();
-                // Extract leading Lnet/minecraft/class_XXXX;
                 if (mapped.startsWith("L") && mapped.contains(";")) {
                     String cls = mapped.substring(1, mapped.indexOf(';')).replace('/', '.');
                     out.add(cls);
@@ -513,12 +690,13 @@ public final class LiveMixinInjector {
     }
 
     private static void collectStringArray(JsonObject obj, String key, List<String> out) {
-        if (!obj.has(key) || !obj.get(key).isJsonArray()) {
+        JsonElement arrEl = obj.get(key);
+        if (arrEl == null || !arrEl.isJsonArray()) {
             return;
         }
-        JsonArray arr = obj.getAsJsonArray(key);
+        JsonArray arr = arrEl.getAsJsonArray();
         for (JsonElement el : arr) {
-            if (el.isJsonPrimitive()) {
+            if (el != null && el.isJsonPrimitive()) {
                 out.add(el.getAsString());
             }
         }

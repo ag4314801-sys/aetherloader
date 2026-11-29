@@ -40,8 +40,8 @@ import java.util.stream.Stream;
 
 /**
  * Standalone runtime Fabric mod & Mixin injection engine for ModSwitcher 1.2.
- * Live-loads fabric-language-kotlin into KnotClassLoader and invokes KotlinAdapter
- * via reflection so Kotlin mods (such as VeinMiner) hot-swap live in /hotmods.
+ * Automatically downloads & injects fabric-language-kotlin (and silk-all when declared)
+ * into KnotClassLoader and invokes KotlinAdapter#create so Kotlin mods hot-swap live.
  */
 public final class RuntimeModEngine {
 
@@ -196,42 +196,59 @@ public final class RuntimeModEngine {
     }
 
     /**
-     * Ensures fabric-language-kotlin is present and injected into Fabric's KnotClassLoader
-     * (downloading it automatically from Modrinth if not found locally in /hotmods or /mods).
+     * Ensures fabric-language-kotlin (and silk-all when requested) are present and
+     * injected into Fabric's KnotClassLoader before loading a Kotlin mod.
      */
-    public void ensureKotlinRuntimeLoaded() {
-        if (resolveKotlinAdapterClass(Thread.currentThread().getContextClassLoader()) != null) {
-            return;
+    public void ensureKotlinRuntimeLoaded(boolean includeSilk) {
+        if (resolveKotlinAdapterClass(Thread.currentThread().getContextClassLoader()) == null) {
+            Path localFlk = findLocalJarByKeyword("fabric-language-kotlin");
+            if (localFlk != null) {
+                mixinInjector.addJarToFabricClasspath(localFlk);
+                log(LogLevel.INFO, "Injected local " + localFlk.getFileName() + " into KnotClassLoader.");
+            } else {
+                ModrinthClient modrinth = AetherLoaderClient.getModrinthClient();
+                if (modrinth != null) {
+                    log(LogLevel.INFO, "Downloading fabric-language-kotlin for live KotlinAdapter support...");
+                    modrinth.downloadAndInjectFabricLanguageKotlin(this);
+                }
+            }
         }
 
-        // 1. Check /hotmods and /mods for an existing fabric-language-kotlin JAR
+        if (includeSilk && findModContainer("silk-all") == null && findModContainer("silk-core") == null) {
+            Path localSilk = findLocalJarByKeyword("silk");
+            if (localSilk != null) {
+                mixinInjector.addJarToFabricClasspath(localSilk);
+                log(LogLevel.INFO, "Injected local " + localSilk.getFileName() + " into KnotClassLoader.");
+            } else {
+                ModrinthClient modrinth = AetherLoaderClient.getModrinthClient();
+                if (modrinth != null) {
+                    log(LogLevel.INFO, "Downloading silk-all dependency into KnotClassLoader...");
+                    modrinth.downloadAndInjectSilk(this);
+                }
+            }
+        }
+    }
+
+    private Path findLocalJarByKeyword(String keyword) {
         for (Path dir : List.of(hotModsDir, standardModsDir)) {
             if (!Files.isDirectory(dir)) {
                 continue;
             }
             try (Stream<Path> stream = Files.list(dir)) {
-                Path flkJar = stream
+                Path match = stream
                     .filter(Files::isRegularFile)
                     .filter(p -> {
                         String n = p.getFileName().toString().toLowerCase();
-                        return n.endsWith(".jar") && n.contains("fabric-language-kotlin");
+                        return n.endsWith(".jar") && n.contains(keyword);
                     })
                     .findFirst()
                     .orElse(null);
-                if (flkJar != null) {
-                    mixinInjector.addJarToFabricClasspath(flkJar);
-                    log(LogLevel.INFO, "Injected local " + flkJar.getFileName() + " into KnotClassLoader.");
-                    return;
+                if (match != null) {
+                    return match;
                 }
             } catch (IOException ignored) {}
         }
-
-        // 2. Auto-download fabric-language-kotlin for 1.21.11 from Modrinth and inject into KnotClassLoader
-        ModrinthClient modrinth = AetherLoaderClient.getModrinthClient();
-        if (modrinth != null) {
-            log(LogLevel.INFO, "Downloading fabric-language-kotlin for live KotlinAdapter support...");
-            modrinth.downloadAndInjectFabricLanguageKotlin(this);
-        }
+        return null;
     }
 
     public List<ScannedModInfo> scanHotMods() {
@@ -300,7 +317,6 @@ public final class RuntimeModEngine {
             return new InjectionResult(false, msg, false, true);
         }
 
-        // Standard Mode fallback: route Mixin mods cleanly to /mods instead of failing mid-injection
         if (mod.hasMixins() && ZeroFlagAgentAttacher.isStandardFallbackMode()) {
             routeToStandardMods(mod, mod.name() + " [Mixin]");
             String msg = "Standard Mode: moved " + mod.name() + " to /mods. Click Clean Exit to apply.";
@@ -357,9 +373,9 @@ public final class RuntimeModEngine {
         try {
             ScannedModInfo freshInfo = ModMetadataAnalyzer.analyze(targetJar);
 
-            // 1. Live-load fabric-language-kotlin into KnotClassLoader first for Kotlin / Silk mods
+            // 1. Live-load fabric-language-kotlin (and silk-all if declared) into KnotClassLoader first
             if (freshInfo.requiresKotlinAdapter() || freshInfo.dependsOnSilk()) {
-                ensureKotlinRuntimeLoaded();
+                ensureKotlinRuntimeLoaded(freshInfo.dependsOnSilk());
             }
 
             // 2. Append target mod JAR to Fabric's active KnotClassLoader
@@ -385,7 +401,7 @@ public final class RuntimeModEngine {
 
             log(LogLevel.INFO, "Injecting " + freshInfo.name() + " v" + freshInfo.version() + " (" + freshInfo.id() + ")...");
 
-            // 5. Invoke main entrypoints (with live KotlinAdapter support for Kotlin singletons)
+            // 5. Invoke main entrypoints (with live KotlinAdapter support)
             for (ScannedModInfo.EntrypointSpec ep : freshInfo.mainEntrypoints()) {
                 Object instance = instantiateEntrypoint(classLoader, container, ep, ModInitializer.class);
                 createdEntrypoints.add(instance);
@@ -396,7 +412,7 @@ public final class RuntimeModEngine {
                 }
             }
 
-            // 6. Invoke client entrypoints (with live KotlinAdapter support for Kotlin singletons)
+            // 6. Invoke client entrypoints (with live KotlinAdapter support)
             for (ScannedModInfo.EntrypointSpec ep : freshInfo.clientEntrypoints()) {
                 Object instance = instantiateEntrypoint(classLoader, container, ep, ClientModInitializer.class);
                 createdEntrypoints.add(instance);
@@ -444,11 +460,6 @@ public final class RuntimeModEngine {
         }
     }
 
-    /**
-     * Instantiates either a standard Java entrypoint or a Kotlin entrypoint via
-     * KotlinAdapter#create(ModContainer, String, Class), with automatic fallback to
-     * Kotlin's static INSTANCE singleton field.
-     */
     private <T> Object instantiateEntrypoint(
         ClassLoader loader,
         ModContainer modContainer,
@@ -467,7 +478,6 @@ public final class RuntimeModEngine {
             : spec.value();
         Class<?> clazz = Class.forName(className, true, loader);
 
-        // Kotlin object singletons expose a public static final INSTANCE field
         try {
             Field instanceField = clazz.getField("INSTANCE");
             Object singleton = instanceField.get(null);

@@ -780,7 +780,7 @@ public final class AetherLoaderScreen extends Screen {
             drawActionButton(context, contentX + contentW - retryW - 10, y + 9, retryW, 22, "Retry Attach",
                 mouseX, mouseY, theme.primary(), () -> {
                     setStatus("Retrying zero-flag JVM agent attach...", theme.primary());
-                    CompletableFuture.runAsync(() -> ZeroFlagAgentAttacher.ensureAttached(engine))
+                    CompletableFuture.runAsync(() -> ZeroFlagAgentAttacher.retryAttach(engine))
                         .thenRun(() -> {
                             if (this.client != null) {
                                 this.client.execute(() -> setStatus(ZeroFlagAgentAttacher.getStatusBanner(),

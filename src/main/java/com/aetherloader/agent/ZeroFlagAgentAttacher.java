@@ -24,12 +24,12 @@ import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
 
 /**
- * Automatically attaches JVM Instrumentation:
- * 1. Prioritizes in-process ByteBuddyAgent.install() FIRST (succeeds immediately on
- *    Android/MojoLauncher when -XX:+EnableDynamicAgentLoading is set, without spawning ProcessBuilder).
- * 2. Only falls back to spawning the external ProcessBuilder (ExternalAttachHelper) if
- *    ByteBuddyAgent.install() throws AND the OS is not Android.
- * 3. If both fail, transitions cleanly to Standard Mode instead of staying in "Agent Pending".
+ * Automatically attaches JVM Instrumentation once at startup (never retries in any background loop
+ * once attached or in STANDARD_FALLBACK):
+ * 1. Prioritizes in-process ByteBuddyAgent.install() FIRST.
+ * 2. Only falls back to spawning ProcessBuilder (ExternalAttachHelper) if ByteBuddyAgent.install()
+ *    throws AND the OS is not Android.
+ * 3. If both fail, enters STANDARD_FALLBACK cleanly.
  */
 public final class ZeroFlagAgentAttacher {
 
@@ -45,6 +45,7 @@ public final class ZeroFlagAgentAttacher {
     private static final Logger LOGGER = LoggerFactory.getLogger("ModSwitcher");
 
     private static volatile AttachState attachState = AttachState.PENDING;
+    private static volatile boolean initialAttemptCompleted = false;
     private static volatile String lastFailureDetail = "";
 
     private ZeroFlagAgentAttacher() {}
@@ -54,10 +55,6 @@ public final class ZeroFlagAgentAttacher {
         return vendor.contains("android") || new File("/system/build.prop").exists();
     }
 
-    /**
-     * Resolves the live Instrumentation handle across both KnotClassLoader and the JVM
-     * System ClassLoader (where VirtualMachine.loadAgent loads Agent-Class).
-     */
     public static Instrumentation getInstrumentation() {
         if (LiveInstrumentAgent.INSTRUMENTATION != null) {
             attachState = AttachState.ATTACHED;
@@ -124,15 +121,35 @@ public final class ZeroFlagAgentAttacher {
         return "Attaching zero-flag JVM agent...";
     }
 
-    public static String getLastFailureDetail() {
-        return lastFailureDetail;
+    /**
+     * Runs at most once automatically. Once ATTACHED or STANDARD_FALLBACK is reached,
+     * subsequent automatic calls return immediately with zero overhead.
+     */
+    public static synchronized boolean ensureAttached(RuntimeModEngine engine) {
+        if (isAttached()) {
+            attachState = AttachState.ATTACHED;
+            initialAttemptCompleted = true;
+            return true;
+        }
+        if (initialAttemptCompleted || attachState == AttachState.STANDARD_FALLBACK) {
+            return false;
+        }
+        return attemptAttachInternal(engine);
     }
 
-    public static synchronized boolean ensureAttached(RuntimeModEngine engine) {
+    /**
+     * Explicit user-triggered retry from Settings & Logs UI.
+     */
+    public static synchronized boolean retryAttach(RuntimeModEngine engine) {
         if (isAttached()) {
             attachState = AttachState.ATTACHED;
             return true;
         }
+        initialAttemptCompleted = false;
+        return attemptAttachInternal(engine);
+    }
+
+    private static boolean attemptAttachInternal(RuntimeModEngine engine) {
         attachState = AttachState.PENDING;
 
         // 1. Prioritize in-process ByteBuddyAgent.install() FIRST
@@ -142,6 +159,7 @@ public final class ZeroFlagAgentAttacher {
                 LiveInstrumentAgent.INSTRUMENTATION = inst;
                 LiveInstrumentAgent.ATTACH_MODE = "BYTEBUDDY_IN_PROCESS";
                 attachState = AttachState.ATTACHED;
+                initialAttemptCompleted = true;
                 log(engine, RuntimeModEngine.LogLevel.SUCCESS,
                     "JVM Instrumentation ACTIVE in-process via ByteBuddyAgent.install() (retransformClasses ready).");
                 return true;
@@ -153,7 +171,7 @@ public final class ZeroFlagAgentAttacher {
             log(engine, RuntimeModEngine.LogLevel.INFO, lastFailureDetail);
         }
 
-        // 2. Skip external ProcessBuilder on Android (where /data/.../bin/java subprocesses are blocked)
+        // 2. Skip external ProcessBuilder on Android
         if (isAndroid()) {
             return enterStandardFallback(engine, "Android JVM detected; skipped external ProcessBuilder attach");
         }
@@ -175,6 +193,7 @@ public final class ZeroFlagAgentAttacher {
 
         if (spawnExternalAttachSubprocess(agentJar, markerFile, engine)) {
             attachState = AttachState.ATTACHED;
+            initialAttemptCompleted = true;
             return true;
         }
 
@@ -183,6 +202,7 @@ public final class ZeroFlagAgentAttacher {
 
     private static boolean enterStandardFallback(RuntimeModEngine engine, String reason) {
         attachState = AttachState.STANDARD_FALLBACK;
+        initialAttemptCompleted = true;
         lastFailureDetail = reason != null ? reason : "Restricted JVM blocked dynamic attach";
         log(engine, RuntimeModEngine.LogLevel.WARN,
             STANDARD_MODE_BANNER + " — Mixin mods will route cleanly to /mods with 1-click Clean Exit."

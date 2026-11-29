@@ -35,9 +35,8 @@ import java.util.function.Consumer;
 
 /**
  * Asynchronous Modrinth v2 REST API client targeting Minecraft 1.21.11 Fabric.
- * Uses null-safe Optional lookups throughout, automatically downloads and injects
- * fabric-language-kotlin (and silk-all / required dependencies) into KnotClassLoader
- * first so Kotlin mods like VeinMiner hot-swap live in /hotmods.
+ * Automatically downloads and injects fabric-language-kotlin and silk-all into
+ * KnotClassLoader so Kotlin mods (such as VeinMiner) hot-swap live in /hotmods.
  */
 public final class ModrinthClient {
 
@@ -45,6 +44,7 @@ public final class ModrinthClient {
     private static final String TARGET_MC_VERSION = "1.21.11";
     private static final String USER_AGENT = "ModSwitcher/1.2.0 (minecraft-fabric-1.21.11)";
     private static final String FLK_PROJECT_ID = "Ha28R6CL";
+    private static final String SILK_SLUG = "silk";
 
     private static final Map<String, String> KNOWN_MODRINTH_TO_FABRIC_ID = Map.of(
         "P7dR8mSH", "fabric-api",
@@ -96,16 +96,27 @@ public final class ModrinthClient {
             .build();
     }
 
-    /**
-     * Downloads the 1.21.11 Fabric build of fabric-language-kotlin into /hotmods and
-     * injects it into Fabric's KnotClassLoader so Kotlin mods can initialize live.
-     */
     public Path downloadAndInjectFabricLanguageKotlin(RuntimeModEngine engine) {
+        return downloadAndInjectLibraryByProjectId(FLK_PROJECT_ID, "Fabric Language Kotlin",
+            "fabric-language-kotlin-1.21.11.jar", engine);
+    }
+
+    public Path downloadAndInjectSilk(RuntimeModEngine engine) {
+        return downloadAndInjectLibraryByProjectId(SILK_SLUG, "Silk",
+            "silk-all-1.21.11.jar", engine);
+    }
+
+    private Path downloadAndInjectLibraryByProjectId(
+        String projectIdOrSlug,
+        String displayName,
+        String fallbackFileName,
+        RuntimeModEngine engine
+    ) {
         try {
-            JsonObject versionObj = fetchLatest12111Version(FLK_PROJECT_ID).orElse(null);
+            JsonObject versionObj = fetchLatest12111Version(projectIdOrSlug).orElse(null);
             if (versionObj == null) {
                 engine.log(RuntimeModEngine.LogLevel.WARN,
-                    "No 1.21.11 Fabric build found for fabric-language-kotlin on Modrinth.");
+                    "No 1.21.11 Fabric build found for " + displayName + " on Modrinth.");
                 return null;
             }
             JsonObject primaryFile = selectPrimaryJar(versionObj).orElse(null);
@@ -113,13 +124,13 @@ public final class ModrinthClient {
                 return null;
             }
             String fileUrl = str(primaryFile, "url", "");
-            String fileName = str(primaryFile, "filename", "fabric-language-kotlin-1.21.11.jar");
+            String fileName = str(primaryFile, "filename", fallbackFileName);
             if (fileUrl.isBlank()) {
                 return null;
             }
             Path destPath = engine.getHotModsDir().resolve(fileName);
             if (!Files.isRegularFile(destPath)) {
-                Path tempFile = Files.createTempFile("modswitcher-flk-", ".jar");
+                Path tempFile = Files.createTempFile("modswitcher-lib-", ".jar");
                 try {
                     downloadFile(fileUrl, tempFile);
                     Files.move(tempFile, destPath, StandardCopyOption.REPLACE_EXISTING);
@@ -129,11 +140,11 @@ public final class ModrinthClient {
             }
             engine.getMixinInjector().addJarToFabricClasspath(destPath);
             engine.log(RuntimeModEngine.LogLevel.SUCCESS,
-                "Downloaded & injected Fabric Language Kotlin into KnotClassLoader live.");
+                "Downloaded & injected " + displayName + " into KnotClassLoader live.");
             return destPath;
         } catch (Exception e) {
             engine.log(RuntimeModEngine.LogLevel.WARN,
-                "Could not auto-download fabric-language-kotlin: " + e.getMessage());
+                "Could not auto-download " + displayName + ": " + e.getMessage());
             return null;
         }
     }
@@ -267,7 +278,6 @@ public final class ModrinthClient {
             );
         }
 
-        // Resolve & inject required dependencies FIRST
         JsonElement depsEl = versionObj.get("dependencies");
         if (depsEl != null && depsEl.isJsonArray()) {
             for (JsonElement depEl : depsEl.getAsJsonArray()) {
@@ -322,7 +332,6 @@ public final class ModrinthClient {
                 return new RuntimeModEngine.InjectionResult(true, scanned.name() + " is already active.", false, false);
             }
 
-            // Live-inject fabric-language-kotlin directly into /hotmods + KnotClassLoader
             boolean isFlk = "fabric-language-kotlin".equalsIgnoreCase(scanned.id()) || FLK_PROJECT_ID.equals(projectId);
             if (isFlk) {
                 Path destPath = engine.getHotModsDir().resolve(fileName);
@@ -330,15 +339,9 @@ public final class ModrinthClient {
                 engine.getMixinInjector().addJarToFabricClasspath(destPath);
                 engine.log(RuntimeModEngine.LogLevel.SUCCESS,
                     "Injected Fabric Language Kotlin into KnotClassLoader live.");
-                return new RuntimeModEngine.InjectionResult(
-                    true,
-                    "Fabric Language Kotlin injected live!",
-                    false,
-                    false
-                );
+                return new RuntimeModEngine.InjectionResult(true, "Fabric Language Kotlin injected live!", false, false);
             }
 
-            // Ensure fabric-language-kotlin is on KnotClassLoader before injecting Kotlin mods
             if (scanned.requiresKotlinAdapter()) {
                 if (!isProjectAlreadyInstalled(FLK_PROJECT_ID, engine) && !visitedProjects.contains(FLK_PROJECT_ID)) {
                     progress.accept("Injecting Fabric Language Kotlin...");
@@ -347,7 +350,17 @@ public final class ModrinthClient {
                         injectedDependencies.add("Fabric Language Kotlin");
                     }
                 } else {
-                    engine.ensureKotlinRuntimeLoaded();
+                    engine.ensureKotlinRuntimeLoaded(false);
+                }
+            }
+
+            if (scanned.dependsOnSilk()) {
+                if (engine.findModContainer("silk-all") == null && engine.findModContainer("silk-core") == null) {
+                    progress.accept("Injecting Silk dependency...");
+                    Path silkPath = downloadAndInjectSilk(engine);
+                    if (silkPath != null) {
+                        injectedDependencies.add("Silk");
+                    }
                 }
             }
 
