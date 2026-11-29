@@ -1,37 +1,28 @@
-name: Build AetherLoader (Fabric 1.21.11)
+name: Build ModSwitcher 1.2.0
 
 on:
   push:
-    branches: [ main, master ]
-  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Java 21
+      - uses: actions/checkout@v4
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           java-version: '21'
           distribution: 'temurin'
-
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '9.2.1'
-
-      - name: Build remapped mod JAR
-        run: gradle build --no-daemon
-
-      - name: Upload compiled JAR artifact
+          gradle-version: '8.12.1'
+      - name: Build Mod JAR
+        run: gradle build
+      - name: Upload Compiled JAR
         uses: actions/upload-artifact@v4
         with:
-          name: aetherloader-1.21.11-jar
-          path: |
-            build/libs/aetherloader-*.jar
-            !build/libs/*-sources.jar
+          name: ModSwitcher-1.2.0-1.21.11
+          path: build/libs/*.jar
