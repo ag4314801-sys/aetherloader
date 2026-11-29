@@ -4,11 +4,7 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.gui.screen.TitleScreen;
-import net.minecraft.client.gui.screen.world.SelectWorldScreen;
 import net.minecraft.client.option.KeyBinding;
-import net.minecraft.server.integrated.IntegratedServer;
-import net.minecraft.util.WorldSavePath;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -38,16 +34,17 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.stream.Stream;
 
 /**
- * Standalone runtime Fabric mod injection engine.
- * Manages .minecraft/hotmods, .minecraft/mods, and .minecraft/config, loads compatible
- * Fabric mods via isolated URLClassLoaders inside a crash-safe sandbox, bridges runtime
- * KeyBindings into GameOptions#allKeys, and supports live unloading.
+ * Standalone runtime Fabric mod & Mixin injection engine for ModSwitcher 1.2.
+ * Manages .minecraft/hotmods, .minecraft/mods, and .minecraft/config, loads
+ * LIVE_COMPATIBLE, LIVE_MIXIN, and WORLD_RELOAD Fabric mods with crash rollback,
+ * weaves & retransforms Mixins live via LiveMixinInjector, bridges runtime
+ * KeyBindings into GameOptions#allKeys, and restores clean vanilla bytecode on Toggle OFF.
  */
 public final class RuntimeModEngine {
 
-    private static final Logger LOGGER = LoggerFactory.getLogger("AetherLoader");
+    private static final Logger LOGGER = LoggerFactory.getLogger("ModSwitcher");
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
-    private static final int MAX_LOG_ENTRIES = 250;
+    private static final int MAX_LOG_ENTRIES = 300;
 
     public enum LogLevel {
         INFO(0xFF94A3B8),
@@ -68,18 +65,29 @@ public final class RuntimeModEngine {
 
     public record LogEntry(String timestamp, LogLevel level, String message) {}
 
-    public record InjectionResult(boolean success, String message, boolean worldReloadRecommended, boolean restartRequired) {}
+    public record InjectionResult(
+        boolean success,
+        String message,
+        boolean worldReloadRecommended,
+        boolean restartRequired,
+        int retransformedClasses
+    ) {
+        public InjectionResult(boolean success, String message, boolean worldReloadRecommended, boolean restartRequired) {
+            this(success, message, worldReloadRecommended, restartRequired, 0);
+        }
+    }
 
     private final Path gameDir;
     private final Path hotModsDir;
     private final Path standardModsDir;
     private final Path configDir;
+    private final LiveMixinInjector mixinInjector;
 
     private final Map<String, LoadedHotMod> activeHotMods = new ConcurrentHashMap<>();
     private final Set<String> pendingRestartMods = ConcurrentHashMap.newKeySet();
     private final Deque<LogEntry> diagnosticsLog = new ConcurrentLinkedDeque<>();
 
-    private volatile boolean worldReloadPending = false;
+    private volatile ScannedModInfo pendingWorldReloadMod = null;
     private volatile boolean watcherRunning = false;
     private volatile long lastDirectoryChangeMs = System.currentTimeMillis();
     private Thread watcherThread;
@@ -89,10 +97,11 @@ public final class RuntimeModEngine {
         this.hotModsDir = gameDir.resolve("hotmods");
         this.standardModsDir = gameDir.resolve("mods");
         this.configDir = gameDir.resolve("config");
+        this.mixinInjector = new LiveMixinInjector(this);
 
         ensureDirectories();
         startDirectoryWatcher();
-        log(LogLevel.INFO, "RuntimeModEngine initialized. Watching /hotmods, /mods, and /config.");
+        log(LogLevel.INFO, "ModSwitcher 1.2 RuntimeModEngine initialized. Watching /hotmods, /mods, and /config.");
     }
 
     private void ensureDirectories() {
@@ -117,16 +126,24 @@ public final class RuntimeModEngine {
         return configDir;
     }
 
+    public LiveMixinInjector getMixinInjector() {
+        return mixinInjector;
+    }
+
     public long getLastDirectoryChangeMs() {
         return lastDirectoryChangeMs;
     }
 
-    public boolean isWorldReloadPending() {
-        return worldReloadPending;
+    public ScannedModInfo getPendingWorldReloadMod() {
+        return pendingWorldReloadMod;
     }
 
-    public void clearWorldReloadPending() {
-        this.worldReloadPending = false;
+    public boolean isWorldReloadPending() {
+        return pendingWorldReloadMod != null;
+    }
+
+    public void clearPendingWorldReloadMod() {
+        this.pendingWorldReloadMod = null;
     }
 
     public Set<String> getPendingRestartMods() {
@@ -157,9 +174,9 @@ public final class RuntimeModEngine {
             diagnosticsLog.removeLast();
         }
         switch (level) {
-            case ERROR -> LOGGER.error("[AetherLoader] {}", message);
-            case WARN -> LOGGER.warn("[AetherLoader] {}", message);
-            default -> LOGGER.info("[AetherLoader] {}", message);
+            case ERROR -> LOGGER.error("[ModSwitcher] {}", message);
+            case WARN -> LOGGER.warn("[ModSwitcher] {}", message);
+            default -> LOGGER.info("[ModSwitcher] {}", message);
         }
     }
 
@@ -211,29 +228,51 @@ public final class RuntimeModEngine {
     }
 
     /**
-     * Loads and initializes a compatible Fabric mod at runtime inside an isolated
-     * URLClassLoader with full crash-rollback protection.
+     * Loads a mod at runtime. For WORLD_RELOAD mods while inside a singleplayer world,
+     * queues the mod for 1-click Save & Apply Now (and still injects immediately if not in a world).
      */
     public synchronized InjectionResult loadHotMod(ScannedModInfo mod) {
         if (mod == null) {
             return new InjectionResult(false, "Invalid mod descriptor.", false, false);
         }
         if (activeHotMods.containsKey(mod.id())) {
-            return new InjectionResult(true, mod.name() + " is already active.", false, false);
+            return new InjectionResult(true, mod.name() + " is already active!", false, false);
         }
         if (FabricLoader.getInstance().isModLoaded(mod.id())) {
-            String msg = mod.name() + " (" + mod.id() + ") is already loaded by Fabric Loader at startup.";
+            String msg = mod.name() + " (" + mod.id() + ") is already loaded by Fabric Loader.";
             log(LogLevel.WARN, msg);
-            return new InjectionResult(false, msg, false, false);
+            return new InjectionResult(true, msg, false, false);
         }
         if (mod.compatibility() == ModCompatibility.RESTART_REQUIRED) {
             pendingRestartMods.add(mod.name() + " (" + mod.version() + ")");
-            String msg = mod.name() + " requires a restart (" + mod.compatibilityReason() + "). Queued for next launch.";
+            String msg = mod.name() + " is a core engine mod (" + mod.compatibilityReason() + "). Queued for next launch.";
             log(LogLevel.WARN, msg);
             return new InjectionResult(false, msg, false, true);
         }
 
-        // Ensure file is enabled (.jar) before opening URLClassLoader
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (mod.compatibility() == ModCompatibility.WORLD_RELOAD && WorldReloadBridge.canSaveAndRejoin(client)) {
+            pendingWorldReloadMod = mod;
+            String msg = mod.name() + " ready! Click 'Save & Apply Now' to reload world & inject cleanly.";
+            log(LogLevel.INFO, msg);
+            return new InjectionResult(true, msg, true, false);
+        }
+
+        return loadHotModImmediate(mod);
+    }
+
+    /**
+     * Immediately injects a mod (Mixins + entrypoints + KeyBindings) inside a crash-safe sandbox.
+     */
+    public synchronized InjectionResult loadHotModImmediate(ScannedModInfo mod) {
+        if (mod == null) {
+            return new InjectionResult(false, "Invalid mod descriptor.", false, false);
+        }
+        if (activeHotMods.containsKey(mod.id())) {
+            return new InjectionResult(true, mod.name() + " is already active!", false, false);
+        }
+
+        // Ensure file ends with .jar
         Path targetJar = mod.jarPath();
         if (!mod.enabled() && targetJar.getFileName().toString().endsWith(".jar.disabled")) {
             try {
@@ -251,19 +290,32 @@ public final class RuntimeModEngine {
         IsolatedModClassLoader classLoader = null;
         List<Object> createdEntrypoints = new ArrayList<>();
         Set<String> keybindSnapshot = RuntimeKeybindBridge.snapshotKeyIds();
-        List<KeyBinding> newlyAddedKeys = Collections.emptyList();
+        List<KeyBinding> newlyAddedKeys;
+        int retransformedCount = 0;
 
         try {
+            ScannedModInfo freshInfo = ModMetadataAnalyzer.analyze(targetJar);
+
+            // 1. Add JAR to Fabric's active KnotClassLoader so Mixin & cross-mod dependencies resolve cleanly
+            mixinInjector.addJarToFabricClasspath(targetJar);
+
+            // 2. If mod has Mixins, register configs and retransform loaded target classes live
+            if (!freshInfo.mixins().isEmpty()) {
+                LiveMixinInjector.MixinInjectionHandle handle = mixinInjector.injectMixins(freshInfo);
+                retransformedCount = handle.retransformedCount();
+            }
+
+            // 3. Create isolated URLClassLoader parented to Fabric's knot classloader
             ClassLoader knotParent = Thread.currentThread().getContextClassLoader();
             if (knotParent == null) {
                 knotParent = RuntimeModEngine.class.getClassLoader();
             }
-            classLoader = new IsolatedModClassLoader(mod.id(), targetJar, knotParent);
+            classLoader = new IsolatedModClassLoader(freshInfo.id(), targetJar, knotParent);
 
-            log(LogLevel.INFO, "Injecting " + mod.name() + " v" + mod.version() + " (" + mod.id() + ")...");
+            log(LogLevel.INFO, "Injecting " + freshInfo.name() + " v" + freshInfo.version() + " (" + freshInfo.id() + ")...");
 
-            // Invoke main entrypoints first
-            for (String epClassName : mod.mainEntrypoints()) {
+            // 4. Invoke main entrypoints
+            for (String epClassName : freshInfo.mainEntrypoints()) {
                 Object instance = instantiateEntrypoint(classLoader, epClassName);
                 createdEntrypoints.add(instance);
                 if (instance instanceof ModInitializer initializer) {
@@ -273,8 +325,8 @@ public final class RuntimeModEngine {
                 }
             }
 
-            // Invoke client entrypoints
-            for (String epClassName : mod.clientEntrypoints()) {
+            // 5. Invoke client entrypoints
+            for (String epClassName : freshInfo.clientEntrypoints()) {
                 Object instance = instantiateEntrypoint(classLoader, epClassName);
                 createdEntrypoints.add(instance);
                 if (instance instanceof ClientModInitializer clientInitializer) {
@@ -284,45 +336,50 @@ public final class RuntimeModEngine {
                 }
             }
 
-            // Bridge any newly registered KeyBindings into live GameOptions#allKeys
+            // 6. Bridge newly added KeyBindings into GameOptions#allKeys
             newlyAddedKeys = RuntimeKeybindBridge.registerNewKeybindings(keybindSnapshot);
 
-            ScannedModInfo updatedInfo = ModMetadataAnalyzer.analyze(targetJar);
-            LoadedHotMod loaded = new LoadedHotMod(updatedInfo, classLoader, createdEntrypoints, newlyAddedKeys);
-            activeHotMods.put(mod.id(), loaded);
+            LoadedHotMod loaded = new LoadedHotMod(freshInfo, classLoader, createdEntrypoints, newlyAddedKeys);
+            activeHotMods.put(freshInfo.id(), loaded);
 
-            boolean needsWorldReload = mod.compatibility() == ModCompatibility.WORLD_RELOAD_REQUIRED;
-            if (needsWorldReload) {
-                worldReloadPending = true;
+            boolean needsWorldReload = freshInfo.compatibility() == ModCompatibility.WORLD_RELOAD;
+            if (needsWorldReload && WorldReloadBridge.canSaveAndRejoin(MinecraftClient.getInstance())) {
+                pendingWorldReloadMod = freshInfo;
             }
 
-            String summary = "Injected " + mod.name() + " live"
-                + (newlyAddedKeys.isEmpty() ? "" : " (+" + newlyAddedKeys.size() + " keybind)")
-                + (needsWorldReload ? " — world reload recommended." : ".");
+            String summary;
+            if (retransformedCount > 0) {
+                summary = "Hot-swapped " + freshInfo.name() + " (" + retransformedCount + " class"
+                    + (retransformedCount == 1 ? "" : "es") + " retransformed live!)";
+            } else if (!freshInfo.mixins().isEmpty()) {
+                summary = "Hot-swapped " + freshInfo.name() + " (" + freshInfo.mixins().size() + " mixin config(s) armed live!)";
+            } else {
+                summary = freshInfo.name() + " active!"
+                    + (newlyAddedKeys.isEmpty() ? "" : " (+" + newlyAddedKeys.size() + " keybind)");
+            }
             log(LogLevel.SUCCESS, summary);
-            return new InjectionResult(true, summary, needsWorldReload, false);
+            return new InjectionResult(true, summary, needsWorldReload, false, retransformedCount);
 
         } catch (Throwable t) {
-            // Crash rollback: clean up any partial state so Minecraft never crashes
-            rollbackFailedLoad(mod.name(), classLoader, createdEntrypoints, keybindSnapshot);
-            String errMsg = "Sandbox caught error loading " + mod.name() + ": "
+            rollbackFailedLoad(mod.id(), mod.name(), classLoader, createdEntrypoints, keybindSnapshot);
+            String errMsg = "Sandbox rolled back " + mod.name() + ": "
                 + t.getClass().getSimpleName() + ": " + t.getMessage();
             log(LogLevel.ERROR, errMsg);
             StringWriter sw = new StringWriter();
             t.printStackTrace(new PrintWriter(sw));
             LOGGER.error("Rollback stacktrace for {}:\n{}", mod.id(), sw);
-            return new InjectionResult(false, errMsg, false, false);
+            return new InjectionResult(false, errMsg, false, false, 0);
         }
     }
 
     /**
-     * Unloads an active runtime mod: invokes optional onShutdown(), removes its keybinds,
-     * closes its IsolatedModClassLoader, and hints garbage collection.
+     * Live Toggle OFF: invokes optional onShutdown(), removes Mixin configs and retransforms
+     * affected classes back to clean vanilla bytecode, removes runtime keybinds, and closes classloader.
      */
-    public synchronized boolean unloadHotMod(String modId) {
+    public synchronized InjectionResult unloadHotMod(String modId) {
         LoadedHotMod loaded = activeHotMods.remove(modId);
         if (loaded == null) {
-            return false;
+            return new InjectionResult(false, "Mod is not currently active.", false, false);
         }
 
         log(LogLevel.INFO, "Unloading " + loaded.info().name() + " (" + modId + ")...");
@@ -335,6 +392,7 @@ public final class RuntimeModEngine {
             }
         }
 
+        int restored = mixinInjector.unloadMixins(modId);
         RuntimeKeybindBridge.unregisterKeybindings(loaded.registeredKeyBindings());
 
         try {
@@ -343,15 +401,21 @@ public final class RuntimeModEngine {
             log(LogLevel.WARN, "Error closing URLClassLoader for " + modId + ": " + e.getMessage());
         }
 
+        if (pendingWorldReloadMod != null && modId.equals(pendingWorldReloadMod.id())) {
+            pendingWorldReloadMod = null;
+        }
+
         System.gc();
-        log(LogLevel.SUCCESS, "Unloaded " + loaded.info().name() + " cleanly.");
-        return true;
+        String msg = restored > 0
+            ? "Unloaded " + loaded.info().name() + " (" + restored + " class" + (restored == 1 ? "" : "es") + " restored to vanilla!)"
+            : "Unloaded " + loaded.info().name() + " cleanly.";
+        log(LogLevel.SUCCESS, msg);
+        return new InjectionResult(true, msg, false, false, restored);
     }
 
     public InjectionResult toggleHotMod(ScannedModInfo mod) {
         if (isHotModLoaded(mod.id())) {
-            unloadHotMod(mod.id());
-            return new InjectionResult(true, "Unloaded " + mod.name(), false, false);
+            return unloadHotMod(mod.id());
         }
         return loadHotMod(mod);
     }
@@ -403,8 +467,8 @@ public final class RuntimeModEngine {
     public int setAllStandardModsEnabled(boolean enable) {
         int changed = 0;
         for (ScannedModInfo mod : scanStandardMods()) {
-            if ("aetherloader".equalsIgnoreCase(mod.id())) {
-                continue; // Never disable self in bulk toggle
+            if ("modswitcher".equalsIgnoreCase(mod.id()) || "aetherloader".equalsIgnoreCase(mod.id())) {
+                continue;
             }
             if (mod.enabled() != enable) {
                 if (toggleStandardMod(mod)) {
@@ -415,9 +479,6 @@ public final class RuntimeModEngine {
         return changed;
     }
 
-    /**
-     * Imports a local .jar file from anywhere on the PC into /hotmods or /mods.
-     */
     public InjectionResult importJar(Path sourceJar, boolean toHotMods, boolean autoInject) {
         if (sourceJar == null || !Files.isRegularFile(sourceJar)) {
             return new InjectionResult(false, "Selected file does not exist.", false, false);
@@ -438,7 +499,7 @@ public final class RuntimeModEngine {
             ScannedModInfo imported = ModMetadataAnalyzer.analyze(destFile);
             if (routeToStandard) {
                 pendingRestartMods.add(imported.name() + " (" + imported.version() + ")");
-                String msg = "Imported " + imported.name() + " into /mods (restart required to apply).";
+                String msg = "Imported " + imported.name() + " into /mods (core engine mod — restart required).";
                 log(LogLevel.WARN, msg);
                 return new InjectionResult(true, msg, false, true);
             }
@@ -454,35 +515,8 @@ public final class RuntimeModEngine {
         }
     }
 
-    /**
-     * Saves and rejoins the active singleplayer world without closing Minecraft,
-     * allowing newly injected client commands and world listeners to bind cleanly.
-     */
     public boolean triggerSingleplayerRejoin(MinecraftClient client) {
-        if (client == null || !client.isIntegratedServerRunning()) {
-            log(LogLevel.WARN, "Quick world rejoin is only available in singleplayer worlds.");
-            return false;
-        }
-        IntegratedServer server = client.getServer();
-        if (server == null) {
-            return false;
-        }
-        String levelDirName = server.getSavePath(WorldSavePath.ROOT).getParent().getFileName().toString();
-        log(LogLevel.INFO, "Saving and rejoining singleplayer world '" + levelDirName + "'...");
-        worldReloadPending = false;
-
-        client.execute(() -> {
-            try {
-                client.disconnectWithSavingScreen();
-                TitleScreen titleScreen = new TitleScreen();
-                client.setScreen(titleScreen);
-                client.createIntegratedServerLoader().start(levelDirName, () -> client.setScreen(new SelectWorldScreen(titleScreen)));
-            } catch (Throwable t) {
-                log(LogLevel.ERROR, "World rejoin encountered an error: " + t.getMessage());
-                client.setScreen(new SelectWorldScreen(new TitleScreen()));
-            }
-        });
-        return true;
+        return WorldReloadBridge.saveInjectAndRejoin(client, this, pendingWorldReloadMod);
     }
 
     private Object instantiateEntrypoint(ClassLoader loader, String entrypointSpec) throws Exception {
@@ -506,6 +540,7 @@ public final class RuntimeModEngine {
     }
 
     private void rollbackFailedLoad(
+        String modId,
         String modName,
         IsolatedModClassLoader classLoader,
         List<Object> partialInstances,
@@ -516,6 +551,9 @@ public final class RuntimeModEngine {
                 invokeMethodIfPresent(inst, "onShutdown");
             } catch (Throwable ignored) {}
         }
+        try {
+            mixinInjector.unloadMixins(modId);
+        } catch (Throwable ignored) {}
         try {
             List<KeyBinding> leakedKeys = RuntimeKeybindBridge.registerNewKeybindings(keybindSnapshot);
             if (!leakedKeys.isEmpty()) {
@@ -561,7 +599,7 @@ public final class RuntimeModEngine {
             } catch (Exception e) {
                 LOGGER.warn("Directory watcher stopped: {}", e.getMessage());
             }
-        }, "AetherLoader-DirWatcher");
+        }, "ModSwitcher-DirWatcher");
         watcherThread.setDaemon(true);
         watcherThread.start();
     }

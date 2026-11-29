@@ -16,6 +16,7 @@ import java.util.Collections;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.zip.ZipEntry;
@@ -23,25 +24,68 @@ import java.util.zip.ZipFile;
 
 /**
  * Inspects any Fabric mod JAR (or .jar.disabled) to parse fabric.mod.json and
- * classify runtime injection compatibility without loading the mod's classes.
+ * classify ModSwitcher 1.2 compatibility:
+ *  - RESTART_REQUIRED: Hard-blocked early pre-launch / OpenGL / ASM core engine mods only.
+ *  - WORLD_RELOAD: Mods adding items, blocks, recipes, commands, or world-join registries.
+ *  - LIVE_MIXIN: Standard Mixin gameplay, rendering-tweak, and utility mods (hot-swapped live).
+ *  - LIVE_COMPATIBLE: Pure-Java client utilities, HUDs, and event-driven mods.
  */
 public final class ModMetadataAnalyzer {
 
-    private static final Set<String> KNOWN_CORE_MODS = Set.of(
-        "sodium", "iris", "lithium", "indium", "vulkanmod", "nvidium",
-        "c2me", "ferritecore", "immediatelyfast", "entityculling",
-        "fabric-api", "fabricloader", "quilt_loader", "optifabric",
-        "replaymod", "distanthorizons", "physicsmod"
+    // Hard-blocked early pre-launch / OpenGL / ASM core engine mods ONLY
+    private static final Set<String> HARD_BLOCKED_CORE_MODS = Set.of(
+        "sodium",
+        "iris",
+        "lithium",
+        "vulkanmod",
+        "fabric-api",
+        "modernfix",
+        "c2me",
+        "immediatelyfast"
+    );
+
+    // Known instant live-swappable Mixin mods
+    private static final Set<String> KNOWN_LIVE_MIXIN_MODS = Set.of(
+        "entityculling",
+        "veinminer",
+        "zoomify",
+        "appleskin",
+        "3dskinlayers",
+        "skinlayers3d",
+        "betterf3",
+        "litematica",
+        "minihud",
+        "tweakeroo",
+        "freecam",
+        "gammautils",
+        "fullbright",
+        "shulkerboxtooltip",
+        "mousetweaks",
+        "jade",
+        "wthit",
+        "xaerominimap",
+        "xaeroworldmap",
+        "journeymap"
+    );
+
+    // Known world-reload mods (creative inventory items/blocks, recipes, or world-join registries)
+    private static final Set<String> KNOWN_WORLD_RELOAD_MODS = Set.of(
+        "jei",
+        "roughlyenoughitems",
+        "rei",
+        "emi",
+        "waystones",
+        "modmenu"
     );
 
     private static final List<String> WORLD_RELOAD_SIGNATURES = List.of(
         "ClientCommandRegistrationCallback",
         "CommandRegistrationCallback",
-        "ClientPlayConnectionEvents",
-        "ClientWorldEvents",
-        "KeyBindingHelper",
-        "EntityRendererRegistry",
-        "BlockRenderLayerMap"
+        "ItemGroupEvents",
+        "CreativeModeTab",
+        "Registries;ITEM",
+        "Registries;BLOCK",
+        "RecipeSerializer"
     );
 
     private ModMetadataAnalyzer() {}
@@ -54,7 +98,7 @@ public final class ModMetadataAnalyzer {
             fileSize = Files.size(jarPath);
         } catch (IOException ignored) {}
 
-        String fallbackId = stripExtension(fileName).toLowerCase().replaceAll("[^a-z0-9_\\-]", "_");
+        String fallbackId = stripExtension(fileName).toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_\\-]", "_");
 
         try (ZipFile zip = new ZipFile(jarPath.toFile())) {
             ZipEntry modJsonEntry = zip.getEntry("fabric.mod.json");
@@ -84,6 +128,7 @@ public final class ModMetadataAnalyzer {
             }
 
             String id = getString(root, "id", fallbackId);
+            String idLower = id.toLowerCase(Locale.ROOT);
             String name = getString(root, "name", id);
             String version = getString(root, "version", "0.0.0");
             String description = getString(root, "description", "No description provided.");
@@ -92,31 +137,30 @@ public final class ModMetadataAnalyzer {
             List<String> clientEntrypoints = extractEntrypoints(root, "client");
             List<String> mainEntrypoints = extractEntrypoints(root, "main");
             List<String> mixins = extractMixins(root);
-            boolean hasAccessWidener = root.has("accessWidener") && !root.get("accessWidener").isJsonNull();
 
             ModCompatibility compatibility;
             String reason;
 
-            if (KNOWN_CORE_MODS.contains(id.toLowerCase())) {
+            if (HARD_BLOCKED_CORE_MODS.contains(idLower)) {
                 compatibility = ModCompatibility.RESTART_REQUIRED;
-                reason = "Core engine / rendering mod (" + id + ") requires game launch";
-            } else if (!mixins.isEmpty()) {
-                compatibility = ModCompatibility.RESTART_REQUIRED;
-                reason = "Declares " + mixins.size() + " Mixin config(s): " + String.join(", ", mixins);
-            } else if (hasAccessWidener) {
-                compatibility = ModCompatibility.RESTART_REQUIRED;
-                reason = "Uses a Fabric Access Widener that transforms classes at launch";
-            } else if (clientEntrypoints.isEmpty() && mainEntrypoints.isEmpty()) {
-                compatibility = ModCompatibility.RESTART_REQUIRED;
-                reason = "Library or resource-only mod with no runtime entrypoints";
+                reason = "Core pre-launch / OpenGL / ASM engine mod (" + id + ") requires game launch";
+            } else if (KNOWN_WORLD_RELOAD_MODS.contains(idLower)) {
+                compatibility = ModCompatibility.WORLD_RELOAD;
+                reason = "Registers inventory/recipe/world menus (" + id + "); Save & Apply Now supported";
+            } else if (KNOWN_LIVE_MIXIN_MODS.contains(idLower)) {
+                compatibility = ModCompatibility.LIVE_MIXIN;
+                reason = "Verified live Mixin hot-swap (" + mixins.size() + " mixin config(s))";
             } else {
                 String worldReloadHit = scanForWorldReloadHooks(zip);
                 if (worldReloadHit != null) {
-                    compatibility = ModCompatibility.WORLD_RELOAD_REQUIRED;
-                    reason = "Uses " + worldReloadHit + "; rejoin world to fully register";
+                    compatibility = ModCompatibility.WORLD_RELOAD;
+                    reason = "Registers " + worldReloadHit + "; Save & Apply Now reloads world cleanly";
+                } else if (!mixins.isEmpty()) {
+                    compatibility = ModCompatibility.LIVE_MIXIN;
+                    reason = "Runtime Mixin weaving (" + mixins.size() + " config(s): " + String.join(", ", mixins) + ")";
                 } else {
                     compatibility = ModCompatibility.LIVE_COMPATIBLE;
-                    reason = "Pure-Java entrypoints with zero Mixins; instant hot-injection supported";
+                    reason = "Pure-Java Fabric mod; instant live injection & toggle supported";
                 }
             }
 
@@ -156,10 +200,6 @@ public final class ModMetadataAnalyzer {
         }
     }
 
-    /**
-     * Scans raw class bytecode UTF-8 constant pool strings for known command/world/keybind hooks
-     * without loading any classes into the JVM.
-     */
     private static String scanForWorldReloadHooks(ZipFile zip) {
         Enumeration<? extends ZipEntry> entries = zip.entries();
         int scannedClasses = 0;

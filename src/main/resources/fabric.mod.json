@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "id": "aetherloader",
+  "id": "modswitcher",
   "version": "${version}",
-  "name": "AetherLoader",
-  "description": "Standalone runtime Fabric mod injection engine, in-game Modrinth store with auto-dependency resolution, standard mod manager, and dark-glassmorphic config & diagnostics suite.",
+  "name": "ModSwitcher",
+  "description": "Zero-flag runtime Fabric mod & Mixin hot-swapper, in-game Modrinth store with auto-dependency injection, singleplayer world save-and-rejoin bridge, and dark-glassmorphic config & diagnostics suite.",
   "authors": [
-    "AetherLoader"
+    "ModSwitcher"
   ],
   "contact": {},
   "license": "MIT",

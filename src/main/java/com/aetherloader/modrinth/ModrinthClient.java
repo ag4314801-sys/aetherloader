@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -33,14 +34,25 @@ import java.util.function.Consumer;
 
 /**
  * Asynchronous Modrinth v2 REST API client targeting Minecraft 1.21.11 Fabric.
- * Supports searching, category filtering, automatic required dependency resolution,
- * downloading, and instant live injection via RuntimeModEngine.
+ * Supports searching, category filtering, automatic dependency resolution & live
+ * dependency-ordered auto-injection (e.g. fabric-language-kotlin, yet_another_config_lib_v3,
+ * cloth-config) before injecting the target mod.
  */
 public final class ModrinthClient {
 
     private static final String API_BASE = "https://api.modrinth.com/v2";
     private static final String TARGET_MC_VERSION = "1.21.11";
-    private static final String USER_AGENT = "AetherLoader/1.0.0 (minecraft-fabric-1.21.11)";
+    private static final String USER_AGENT = "ModSwitcher/1.2.0 (minecraft-fabric-1.21.11)";
+
+    private static final Map<String, String> KNOWN_MODRINTH_TO_FABRIC_ID = Map.of(
+        "P7dR8mSH", "fabric-api",
+        "Ha28R6CL", "fabric-language-kotlin",
+        "1eAoo2KR", "yet_another_config_lib_v3",
+        "9s6osm5g", "cloth-config",
+        "lhGA9TYQ", "architectury",
+        "GcWjdA9I", "malilib",
+        "ccKDOlHs", "owo"
+    );
 
     public enum CategoryFilter {
         ALL("All", null),
@@ -71,7 +83,7 @@ public final class ModrinthClient {
 
     public ModrinthClient() {
         this.ioExecutor = Executors.newFixedThreadPool(3, r -> {
-            Thread t = new Thread(r, "AetherLoader-Modrinth");
+            Thread t = new Thread(r, "ModSwitcher-Modrinth");
             t.setDaemon(true);
             return t;
         });
@@ -136,8 +148,8 @@ public final class ModrinthClient {
     }
 
     /**
-     * Resolves matching 1.21.11 Fabric version and all required dependencies, downloads them,
-     * and injects live-compatible mods immediately on the client thread via RuntimeModEngine.
+     * Resolves required dependencies in dependency order, downloads & live-injects them first,
+     * then downloads and live-injects the requested mod.
      */
     public CompletableFuture<RuntimeModEngine.InjectionResult> installAndApply(
         ModrinthProject project,
@@ -147,8 +159,24 @@ public final class ModrinthClient {
     ) {
         return CompletableFuture.supplyAsync(() -> {
             Set<String> visitedProjects = new HashSet<>();
+            List<String> injectedDependencies = new ArrayList<>();
             try {
-                return installRecursive(project.projectId(), project.title(), engine, autoInject, visitedProjects, progressCallback);
+                RuntimeModEngine.InjectionResult res = installRecursive(
+                    project.projectId(),
+                    project.title(),
+                    false,
+                    engine,
+                    autoInject,
+                    visitedProjects,
+                    injectedDependencies,
+                    progressCallback
+                );
+                if (res.success() && !injectedDependencies.isEmpty() && !res.restartRequired() && !res.worldReloadRecommended()) {
+                    String combined = project.title() + " + " + String.join(" + ", injectedDependencies) + " active!";
+                    engine.log(RuntimeModEngine.LogLevel.SUCCESS, combined);
+                    return new RuntimeModEngine.InjectionResult(true, combined, false, false, res.retransformedClasses());
+                }
+                return res;
             } catch (Exception e) {
                 engine.log(RuntimeModEngine.LogLevel.ERROR, "Install failed for " + project.title() + ": " + e.getMessage());
                 return new RuntimeModEngine.InjectionResult(false, "Install failed: " + e.getMessage(), false, false);
@@ -159,9 +187,11 @@ public final class ModrinthClient {
     private RuntimeModEngine.InjectionResult installRecursive(
         String projectId,
         String displayName,
+        boolean isDependency,
         RuntimeModEngine engine,
         boolean autoInject,
         Set<String> visitedProjects,
+        List<String> injectedDependencies,
         Consumer<String> progress
     ) throws Exception {
         if (!visitedProjects.add(projectId)) {
@@ -179,7 +209,7 @@ public final class ModrinthClient {
             );
         }
 
-        // Resolve required dependencies first
+        // 1. Resolve & live-inject required dependencies FIRST (depth-first dependency order)
         if (versionObj.has("dependencies") && versionObj.get("dependencies").isJsonArray()) {
             for (JsonElement depEl : versionObj.getAsJsonArray("dependencies")) {
                 JsonObject dep = depEl.getAsJsonObject();
@@ -194,13 +224,20 @@ public final class ModrinthClient {
                 if (isProjectAlreadyInstalled(depProjectId, engine)) {
                     continue;
                 }
-                engine.log(RuntimeModEngine.LogLevel.INFO, "Auto-resolving required dependency " + depProjectId + " for " + displayName + "...");
-                progress.accept("Downloading dependency " + depProjectId + "...");
-                installRecursive(depProjectId, "Dependency " + depProjectId, engine, autoInject, visitedProjects, progress);
+                String depTitle = fetchProjectTitle(depProjectId);
+                engine.log(RuntimeModEngine.LogLevel.INFO,
+                    "Auto-resolving required dependency " + depTitle + " for " + displayName + "...");
+                progress.accept("Installing dependency " + depTitle + "...");
+                RuntimeModEngine.InjectionResult depRes = installRecursive(
+                    depProjectId, depTitle, true, engine, true, visitedProjects, injectedDependencies, progress
+                );
+                if (depRes.success() && !depRes.restartRequired()) {
+                    injectedDependencies.add(depTitle);
+                }
             }
         }
 
-        // Pick primary .jar file
+        // 2. Pick primary .jar file
         JsonObject primaryFile = selectPrimaryJar(versionObj);
         if (primaryFile == null) {
             return new RuntimeModEngine.InjectionResult(false, "No downloadable JAR file found for " + displayName, false, false);
@@ -213,15 +250,14 @@ public final class ModrinthClient {
         }
 
         progress.accept("Downloading " + fileName + "...");
-        Path tempFile = Files.createTempFile("aetherloader-", ".jar");
+        Path tempFile = Files.createTempFile("modswitcher-", ".jar");
         try {
             downloadFile(fileUrl, tempFile);
             ScannedModInfo scanned = ModMetadataAnalyzer.analyze(tempFile);
 
-            // Check if already loaded by Fabric Loader
-            if (FabricLoader.getInstance().isModLoaded(scanned.id())) {
+            if (FabricLoader.getInstance().isModLoaded(scanned.id()) || engine.isHotModLoaded(scanned.id())) {
                 Files.deleteIfExists(tempFile);
-                return new RuntimeModEngine.InjectionResult(true, scanned.name() + " is already loaded.", false, false);
+                return new RuntimeModEngine.InjectionResult(true, scanned.name() + " is already active.", false, false);
             }
 
             boolean isCore = scanned.compatibility() == ModCompatibility.RESTART_REQUIRED;
@@ -232,7 +268,7 @@ public final class ModrinthClient {
             ScannedModInfo installedInfo = ModMetadataAnalyzer.analyze(destPath);
             if (isCore) {
                 engine.log(RuntimeModEngine.LogLevel.WARN,
-                    "Installed " + installedInfo.name() + " into /mods (Core/Mixin mod — restart required).");
+                    "Installed " + installedInfo.name() + " into /mods (Core engine mod — restart required).");
                 return new RuntimeModEngine.InjectionResult(
                     true,
                     "Downloaded " + installedInfo.name() + " to /mods (restart required).",
@@ -243,14 +279,19 @@ public final class ModrinthClient {
 
             engine.log(RuntimeModEngine.LogLevel.SUCCESS, "Downloaded " + installedInfo.name() + " into /hotmods.");
             if (autoInject) {
-                progress.accept("Injecting " + installedInfo.name() + " live...");
+                progress.accept("Live-injecting " + installedInfo.name() + "...");
                 CompletableFuture<RuntimeModEngine.InjectionResult> injectFuture = new CompletableFuture<>();
                 MinecraftClient client = MinecraftClient.getInstance();
                 if (client != null) {
-                    client.execute(() -> injectFuture.complete(engine.loadHotMod(installedInfo)));
+                    client.execute(() -> {
+                        RuntimeModEngine.InjectionResult r = isDependency
+                            ? engine.loadHotModImmediate(installedInfo)
+                            : engine.loadHotMod(installedInfo);
+                        injectFuture.complete(r);
+                    });
                     return injectFuture.join();
                 }
-                return engine.loadHotMod(installedInfo);
+                return isDependency ? engine.loadHotModImmediate(installedInfo) : engine.loadHotMod(installedInfo);
             }
             return new RuntimeModEngine.InjectionResult(true, "Downloaded " + installedInfo.name() + " to /hotmods.", false, false);
         } finally {
@@ -259,22 +300,35 @@ public final class ModrinthClient {
     }
 
     private boolean isProjectAlreadyInstalled(String depProjectId, RuntimeModEngine engine) {
-        // Common well-known Modrinth IDs -> Fabric mod IDs
-        if ("P7dR8mSH".equals(depProjectId) && FabricLoader.getInstance().isModLoaded("fabric-api")) {
-            return true;
-        }
-        if ("Ha28R6CL".equals(depProjectId) && FabricLoader.getInstance().isModLoaded("fabric-language-kotlin")) {
+        String mappedId = KNOWN_MODRINTH_TO_FABRIC_ID.get(depProjectId);
+        if (mappedId != null && (FabricLoader.getInstance().isModLoaded(mappedId) || engine.isHotModLoaded(mappedId))) {
             return true;
         }
         try {
             String projJson = getJson(API_BASE + "/project/" + encode(depProjectId));
             JsonObject proj = JsonParser.parseString(projJson).getAsJsonObject();
             String slug = str(proj, "slug", "").toLowerCase();
-            if (!slug.isEmpty() && (FabricLoader.getInstance().isModLoaded(slug) || engine.isHotModLoaded(slug))) {
-                return true;
+            if (!slug.isEmpty()) {
+                String alt = slug.replace('-', '_');
+                if (FabricLoader.getInstance().isModLoaded(slug)
+                    || FabricLoader.getInstance().isModLoaded(alt)
+                    || engine.isHotModLoaded(slug)
+                    || engine.isHotModLoaded(alt)) {
+                    return true;
+                }
             }
         } catch (Exception ignored) {}
         return false;
+    }
+
+    private String fetchProjectTitle(String projectId) {
+        try {
+            String projJson = getJson(API_BASE + "/project/" + encode(projectId));
+            JsonObject proj = JsonParser.parseString(projJson).getAsJsonObject();
+            return str(proj, "title", projectId);
+        } catch (Exception ignored) {
+            return projectId;
+        }
     }
 
     private JsonObject fetchLatest12111Version(String projectId) throws IOException, InterruptedException {

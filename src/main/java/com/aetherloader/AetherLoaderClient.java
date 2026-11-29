@@ -1,5 +1,6 @@
 package com.aetherloader;
 
+import com.aetherloader.agent.ZeroFlagAgentAttacher;
 import com.aetherloader.config.AetherConfig;
 import com.aetherloader.engine.RuntimeModEngine;
 import com.aetherloader.engine.ScannedModInfo;
@@ -17,10 +18,13 @@ import net.minecraft.client.util.InputUtil;
 import net.minecraft.util.Identifier;
 import org.lwjgl.glfw.GLFW;
 
+import java.util.concurrent.CompletableFuture;
+
 public final class AetherLoaderClient implements ClientModInitializer {
 
-    public static final String MOD_ID = "aetherloader";
-    public static final KeyBinding.Category KEY_CATEGORY = KeyBinding.Category.create(Identifier.of(MOD_ID, "general"));
+    public static final String MOD_ID = "modswitcher";
+    public static final String MOD_VERSION = "1.2.0";
+    public static final KeyBinding.Category KEY_CATEGORY = KeyBinding.Category.create(Identifier.of("aetherloader", "general"));
 
     private static KeyBinding openGuiKey;
     private static AetherConfig config;
@@ -32,6 +36,10 @@ public final class AetherLoaderClient implements ClientModInitializer {
         engine = new RuntimeModEngine();
         config = AetherConfig.load(engine.getConfigDir());
         modrinthClient = new ModrinthClient();
+
+        // Automatically attach zero-flag out-of-process JVM Instrumentation asynchronously
+        // so client startup never stalls while runtime-agent.jar attaches.
+        CompletableFuture.runAsync(() -> ZeroFlagAgentAttacher.ensureAttached(engine));
 
         openGuiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
             "key.aetherloader.open",
@@ -46,20 +54,26 @@ public final class AetherLoaderClient implements ClientModInitializer {
             }
         });
 
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
+            dispatcher.register(ClientCommandManager.literal("modswitcher")
+                .executes(ctx -> {
+                    MinecraftClient client = MinecraftClient.getInstance();
+                    client.execute(() -> openScreen(client));
+                    return 1;
+                }));
             dispatcher.register(ClientCommandManager.literal("aetherloader")
                 .executes(ctx -> {
                     MinecraftClient client = MinecraftClient.getInstance();
                     client.execute(() -> openScreen(client));
                     return 1;
-                }))
-        );
+                }));
+        });
 
         ClientLifecycleEvents.CLIENT_STARTED.register(client -> {
             if (config.isAutoLoadHotModsOnStartup()) {
                 for (ScannedModInfo mod : engine.scanHotMods()) {
                     if (mod.enabled() && mod.canHotLoad()) {
-                        engine.loadHotMod(mod);
+                        engine.loadHotModImmediate(mod);
                     }
                 }
             }

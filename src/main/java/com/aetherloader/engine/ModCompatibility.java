@@ -7,17 +7,23 @@ public enum ModCompatibility {
         0x2E10B981,
         "Pure-Java client utility or event mod; safe to inject & toggle instantly."
     ),
-    WORLD_RELOAD_REQUIRED(
+    LIVE_MIXIN(
+        "LIVE MIXIN",
+        0xFF06B6D4,
+        0x2E06B6D4,
+        "Standard Mixin mod; weaves & retransforms classes live with instant Toggle OFF."
+    ),
+    WORLD_RELOAD(
         "WORLD RELOAD",
         0xFFF59E0B,
         0x2EF59E0B,
-        "Registers client commands, keybinds, or world listeners; rejoin world for full effect."
+        "Registers items, recipes, commands, or world hooks; Save & Apply Now reloads world."
     ),
     RESTART_REQUIRED(
         "RESTART REQ",
         0xFFEF4444,
         0x2EEF4444,
-        "Patches core rendering/engine classes via Mixins or Access Wideners; requires restart."
+        "Early pre-launch / OpenGL / ASM core engine mod; requires full game restart."
     );
 
     private final String badgeLabel;

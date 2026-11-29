@@ -1,10 +1,12 @@
 package com.aetherloader.gui;
 
 import com.aetherloader.AetherLoaderClient;
+import com.aetherloader.agent.ZeroFlagAgentAttacher;
 import com.aetherloader.config.AetherConfig;
 import com.aetherloader.engine.ModCompatibility;
 import com.aetherloader.engine.RuntimeModEngine;
 import com.aetherloader.engine.ScannedModInfo;
+import com.aetherloader.engine.WorldReloadBridge;
 import com.aetherloader.modrinth.ModrinthClient;
 import com.aetherloader.modrinth.ModrinthProject;
 import net.minecraft.client.gui.Click;
@@ -33,9 +35,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Dark-glassmorphic custom Screen for AetherLoader.
- * Features 5 sidebar tabs: Live Mods (/hotmods), Modrinth Store, Standard (/mods),
- * Config Editor, and Settings & Diagnostics.
+ * Dark-glassmorphic custom Screen for ModSwitcher 1.2.
+ * Features 5 sidebar tabs: Live Mods (/hotmods), Modrinth Store, Standard Mods (/mods),
+ * Config Editor, and Settings & Logs (with live Zero-Flag Instrumentation status).
  */
 public final class AetherLoaderScreen extends Screen {
 
@@ -44,7 +46,7 @@ public final class AetherLoaderScreen extends Screen {
         MODRINTH("Modrinth Store", "1.21.11 Fabric"),
         STANDARD_MODS("Standard Mods", "/mods"),
         CONFIG_EDITOR("Config Editor", "/config"),
-        SETTINGS("Settings & Logs", "Diagnostics");
+        SETTINGS("Settings & Logs", "Agent & Diagnostics");
 
         private final String label;
         private final String subtitle;
@@ -82,7 +84,6 @@ public final class AetherLoaderScreen extends Screen {
     private double scrollOffset = 0.0;
     private double maxScroll = 0.0;
 
-    // Cached directory snapshots
     private List<ScannedModInfo> hotMods = new ArrayList<>();
     private List<ScannedModInfo> standardMods = new ArrayList<>();
     private List<Path> configFiles = new ArrayList<>();
@@ -105,20 +106,19 @@ public final class AetherLoaderScreen extends Screen {
     // Settings state
     private boolean capturingKeybind = false;
 
-    // Smooth toggle pill animation states (0.0f = OFF, 1.0f = ON)
+    // Smooth toggle pill animation states
     private final Map<String, Float> toggleAnimations = new HashMap<>();
 
     // Toast status bar
-    private String statusMessage = "Drop any .jar file onto this window to import instantly.";
+    private String statusMessage = "Zero-flag hot-swapper ready. Drop any Fabric 1.21.11 .jar onto this window.";
     private int statusColor = COL_TEXT_SECONDARY;
 
-    // Layout geometry (recomputed on init / resize)
+    // Layout geometry
     private int shellX, shellY, shellW, shellH;
     private int sidebarW;
     private int contentX, contentY, contentW, contentH;
     private int listTop, listBottom;
 
-    // Clickable hitboxes rebuilt each render pass
     private final List<HitAction> hitActions = new ArrayList<>();
 
     private record HitAction(int x, int y, int w, int h, Runnable action) {
@@ -138,13 +138,13 @@ public final class AetherLoaderScreen extends Screen {
     @Override
     protected void init() {
         super.init();
-        int marginX = Math.max(18, this.width / 16);
-        int marginY = Math.max(16, this.height / 16);
+        int marginX = Math.max(16, this.width / 18);
+        int marginY = Math.max(14, this.height / 18);
         this.shellX = marginX;
         this.shellY = marginY;
-        this.shellW = Math.max(460, this.width - marginX * 2);
-        this.shellH = Math.max(280, this.height - marginY * 2);
-        this.sidebarW = Math.min(168, Math.max(132, shellW / 4));
+        this.shellW = Math.max(480, this.width - marginX * 2);
+        this.shellH = Math.max(300, this.height - marginY * 2);
+        this.sidebarW = Math.min(168, Math.max(136, shellW / 4));
         this.contentX = shellX + sidebarW + 14;
         this.contentY = shellY + 14;
         this.contentW = shellW - sidebarW - 28;
@@ -201,22 +201,15 @@ public final class AetherLoaderScreen extends Screen {
         hitActions.clear();
         AetherConfig.AccentTheme theme = config.getTheme();
 
-        // Dark translucent obsidian gradient backdrop
         context.fillGradient(0, 0, this.width, this.height, COL_BACKDROP_TOP, COL_BACKDROP_BOTTOM);
 
-        // Main glassmorphic shell
         context.fill(shellX, shellY, shellX + shellW, shellY + shellH, COL_SHELL_BG);
         drawOutline(context, shellX, shellY, shellW, shellH, COL_BORDER_SUBTLE);
-        // Subtle glowing top accent bar
         context.fillGradient(shellX + 1, shellY + 1, shellX + shellW - 1, shellY + 3, theme.primary(), theme.secondary());
 
-        // Sidebar panel
         renderSidebar(context, mouseX, mouseY, theme);
-
-        // Main header & search/filter bar
         renderHeader(context, mouseX, mouseY, theme);
 
-        // Active tab body
         switch (activeTab) {
             case LIVE_MODS -> renderLiveModsTab(context, mouseX, mouseY, deltaTicks, theme);
             case MODRINTH -> renderModrinthTab(context, mouseX, mouseY, theme);
@@ -225,7 +218,6 @@ public final class AetherLoaderScreen extends Screen {
             case SETTINGS -> renderSettingsTab(context, mouseX, mouseY, theme);
         }
 
-        // Bottom status footer
         renderFooter(context, mouseX, mouseY, theme);
     }
 
@@ -233,11 +225,18 @@ public final class AetherLoaderScreen extends Screen {
         context.fill(shellX + 1, shellY + 3, shellX + sidebarW, shellY + shellH - 1, COL_SIDEBAR_BG);
         context.fill(shellX + sidebarW, shellY + 3, shellX + sidebarW + 1, shellY + shellH - 1, COL_BORDER_SUBTLE);
 
-        // Brand title
-        context.drawText(this.textRenderer, "AETHERLOADER", shellX + 14, shellY + 16, theme.primary(), true);
-        context.drawText(this.textRenderer, "Fabric 1.21.11 Engine", shellX + 14, shellY + 29, COL_TEXT_MUTED, false);
+        // Brand title & version
+        context.drawText(this.textRenderer, "MODSWITCHER", shellX + 14, shellY + 14, theme.primary(), true);
+        context.drawText(this.textRenderer, "v" + AetherLoaderClient.MOD_VERSION + " • Fabric 1.21.11",
+            shellX + 14, shellY + 27, COL_TEXT_MUTED, false);
 
-        int navY = shellY + 52;
+        // Compact zero-flag agent indicator dot
+        boolean agentOk = ZeroFlagAgentAttacher.isAttached();
+        context.fill(shellX + 14, shellY + 41, shellX + 19, shellY + 46, agentOk ? COL_SUCCESS : COL_WARN);
+        context.drawText(this.textRenderer, agentOk ? "Zero-Flag Agent ON" : "Agent Pending",
+            shellX + 24, shellY + 39, agentOk ? COL_SUCCESS : COL_WARN, false);
+
+        int navY = shellY + 56;
         int navH = 34;
         for (Tab tab : Tab.values()) {
             boolean selected = tab == activeTab;
@@ -251,17 +250,20 @@ public final class AetherLoaderScreen extends Screen {
                 context.fill(shellX + 8, navY, shellX + sidebarW - 8, navY + navH, COL_CARD_HOVER);
             }
 
-            context.drawText(this.textRenderer, tab.label, shellX + 18, navY + 7,
-                selected ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, selected);
-            context.drawText(this.textRenderer, tab.subtitle, shellX + 18, navY + 19, COL_TEXT_MUTED, false);
-
-            // Live count pill for Live Mods & Standard Mods
             String countBadge = null;
             if (tab == Tab.LIVE_MODS) {
                 countBadge = engine.getActiveHotMods().size() + "/" + hotMods.size();
             } else if (tab == Tab.STANDARD_MODS) {
                 countBadge = Integer.toString(standardMods.size());
             }
+
+            int badgeReserve = countBadge != null ? this.textRenderer.getWidth(countBadge) + 18 : 8;
+            int maxNavTextW = Math.max(40, sidebarW - 24 - badgeReserve);
+            context.drawText(this.textRenderer, trimToWidth(tab.label, maxNavTextW), shellX + 18, navY + 7,
+                selected ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, selected);
+            context.drawText(this.textRenderer, trimToWidth(tab.subtitle, maxNavTextW), shellX + 18, navY + 19,
+                COL_TEXT_MUTED, false);
+
             if (countBadge != null) {
                 int bw = this.textRenderer.getWidth(countBadge) + 8;
                 int bx = shellX + sidebarW - 14 - bw;
@@ -281,12 +283,12 @@ public final class AetherLoaderScreen extends Screen {
                     refreshLocalLists();
                 }
             }));
-            navY += navH + 6;
+            navY += navH + 5;
         }
 
-        // Pending restart indicator at bottom of sidebar
+        // Clean Exit button
         int pendingCount = engine.getPendingRestartMods().size();
-        int btnY = shellY + shellH - 40;
+        int btnY = shellY + shellH - 38;
         int btnW = sidebarW - 16;
         boolean exitHover = isInside(mouseX, mouseY, shellX + 8, btnY, btnW, 26);
         int exitBg = pendingCount > 0 ? (exitHover ? 0xFFDC2626 : 0xCC991B1B) : (exitHover ? COL_CARD_HOVER : COL_CARD_BG);
@@ -305,10 +307,8 @@ public final class AetherLoaderScreen extends Screen {
     private void renderHeader(DrawContext context, int mouseX, int mouseY, AetherConfig.AccentTheme theme) {
         context.drawText(this.textRenderer, activeTab.label, contentX, contentY, COL_TEXT_PRIMARY, true);
 
-        // Action buttons on right side of header
         int rightX = contentX + contentW;
 
-        // Close [X] button
         int closeW = 22;
         rightX -= closeW;
         drawActionButton(context, rightX, contentY - 2, closeW, 20, "X", mouseX, mouseY, COL_BORDER_SUBTLE, this::close);
@@ -353,15 +353,21 @@ public final class AetherLoaderScreen extends Screen {
             });
         }
 
-        // Search bar (shown on Live Mods, Modrinth, Standard Mods, Config Editor)
         if (activeTab != Tab.SETTINGS) {
             int searchY = contentY + 26;
-            int searchW = activeTab == Tab.MODRINTH ? Math.max(140, contentW - 292) : contentW;
+            int totalFilterW = 0;
+            if (activeTab == Tab.MODRINTH) {
+                for (ModrinthClient.CategoryFilter f : ModrinthClient.CategoryFilter.values()) {
+                    totalFilterW += this.textRenderer.getWidth(f.label()) + 14;
+                }
+            }
+            int searchW = activeTab == Tab.MODRINTH ? Math.max(110, contentW - totalFilterW - 6) : contentW;
+
             context.fill(contentX, searchY, contentX + searchW, searchY + 24, COL_INPUT_BG);
             drawOutline(context, contentX, searchY, searchW, 24, searchFocused ? theme.primary() : COL_BORDER_SUBTLE);
 
             String placeholder = activeTab == Tab.MODRINTH
-                ? "Search Modrinth 1.21.11 Fabric mods (Enter to search)..."
+                ? "Search Modrinth 1.21.11 (Enter)..."
                 : "Filter by name, ID, or file...";
             String shownText = searchQuery.isEmpty() && !searchFocused
                 ? placeholder
@@ -374,16 +380,15 @@ public final class AetherLoaderScreen extends Screen {
                 this.configEditLine = -1;
             }));
 
-            // Modrinth category filter pills next to search box
             if (activeTab == Tab.MODRINTH) {
                 int fx = contentX + searchW + 6;
                 for (ModrinthClient.CategoryFilter f : ModrinthClient.CategoryFilter.values()) {
-                    int fw = this.textRenderer.getWidth(f.label()) + 12;
+                    int fw = this.textRenderer.getWidth(f.label()) + 10;
                     boolean sel = f == modrinthFilter;
                     boolean hov = isInside(mouseX, mouseY, fx, searchY + 1, fw, 22);
                     context.fill(fx, searchY + 1, fx + fw, searchY + 23, sel ? theme.glow() : (hov ? COL_CARD_HOVER : COL_CARD_BG));
                     drawOutline(context, fx, searchY + 1, fw, 22, sel ? theme.primary() : COL_BORDER_SUBTLE);
-                    context.drawText(this.textRenderer, f.label(), fx + 6, searchY + 8,
+                    context.drawText(this.textRenderer, f.label(), fx + 5, searchY + 8,
                         sel ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, false);
                     ModrinthClient.CategoryFilter picked = f;
                     hitActions.add(new HitAction(fx, searchY + 1, fw, 22, () -> {
@@ -399,24 +404,26 @@ public final class AetherLoaderScreen extends Screen {
     private void renderLiveModsTab(DrawContext context, int mouseX, int mouseY, float deltaTicks, AetherConfig.AccentTheme theme) {
         int currentTop = listTop;
 
-        // World-Reload helper banner when a WORLD_RELOAD_REQUIRED mod was injected in singleplayer
-        if (engine.isWorldReloadPending() && this.client != null && this.client.isIntegratedServerRunning()) {
+        // WorldReloadBridge prompt banner for WORLD_RELOAD mods in singleplayer
+        if (engine.isWorldReloadPending() && WorldReloadBridge.canSaveAndRejoin(this.client)) {
+            ScannedModInfo pending = engine.getPendingWorldReloadMod();
             int bannerH = 28;
             context.fill(contentX, currentTop, contentX + contentW, currentTop + bannerH, 0x33F59E0B);
             drawOutline(context, contentX, currentTop, contentW, bannerH, COL_WARN);
-            context.drawText(this.textRenderer,
-                "A newly injected mod registers commands/keybinds. Rejoin world to bind cleanly.",
+            int btnW = 112;
+            String promptTxt = (pending != null ? pending.name() : "World-level mod")
+                + " requires world reload to bind registries cleanly.";
+            context.drawText(this.textRenderer, trimToWidth(promptTxt, contentW - btnW - 22),
                 contentX + 8, currentTop + 10, COL_WARN, false);
-            int rjW = 112;
-            drawActionButton(context, contentX + contentW - rjW - 6, currentTop + 4, rjW, 20,
-                "Save & Rejoin World", mouseX, mouseY, COL_WARN, () -> engine.triggerSingleplayerRejoin(this.client));
+            drawActionButton(context, contentX + contentW - btnW - 6, currentTop + 4, btnW, 20,
+                "Save & Apply Now", mouseX, mouseY, COL_WARN, () -> engine.triggerSingleplayerRejoin(this.client));
             currentTop += bannerH + 8;
         }
 
         List<ScannedModInfo> filtered = filterMods(hotMods);
         if (filtered.isEmpty()) {
             renderEmptyState(context, currentTop, "No mods in .minecraft/hotmods yet.",
-                "Drag & drop a Fabric 1.21.11 .jar onto this screen or install from Modrinth Store.");
+                "Drag & drop any Fabric 1.21.11 .jar or install from Modrinth Store.");
             maxScroll = 0;
             return;
         }
@@ -433,47 +440,51 @@ public final class AetherLoaderScreen extends Screen {
 
         for (ScannedModInfo mod : filtered) {
             if (y + cardH >= currentTop && y <= listBottom) {
-                boolean hovered = isInside(mouseX, mouseY, contentX, y, contentW - 10, cardH)
+                int cardW = contentW - 10;
+                boolean hovered = isInside(mouseX, mouseY, contentX, y, cardW, cardH)
                     && mouseY >= currentTop && mouseY <= listBottom;
-                context.fill(contentX, y, contentX + contentW - 10, y + cardH, hovered ? COL_CARD_HOVER : COL_CARD_BG);
+                context.fill(contentX, y, contentX + cardW, y + cardH, hovered ? COL_CARD_HOVER : COL_CARD_BG);
                 boolean active = engine.isHotModLoaded(mod.id());
-                drawOutline(context, contentX, y, contentW - 10, cardH, active ? theme.primary() : COL_BORDER_SUBTLE);
+                drawOutline(context, contentX, y, cardW, cardH, active ? theme.primary() : COL_BORDER_SUBTLE);
 
-                // Mod name & version
-                context.drawText(this.textRenderer, mod.name(), contentX + 12, y + 8, COL_TEXT_PRIMARY, true);
-                int nameW = this.textRenderer.getWidth(mod.name());
-                context.drawText(this.textRenderer, "v" + mod.version(), contentX + 18 + nameW, y + 8, COL_TEXT_MUTED, false);
-
-                // Compatibility badge
-                ModCompatibility compat = mod.compatibility();
-                int badgeX = contentX + 26 + nameW + this.textRenderer.getWidth("v" + mod.version());
-                drawBadge(context, badgeX, y + 6, compat.badgeLabel(), compat.badgeTextArgb(), compat.badgeBgArgb());
-
-                // Description & reason
-                context.drawText(this.textRenderer, trimToWidth(mod.description(), contentW - 210),
-                    contentX + 12, y + 24, COL_TEXT_SECONDARY, false);
-                context.drawText(this.textRenderer, trimToWidth(mod.compatibilityReason(), contentW - 210),
-                    contentX + 12, y + 39, COL_TEXT_MUTED, false);
-
-                // Right-side controls: Move to /mods + Animated ON/OFF Toggle Pill
+                // Right-side controls geometry first so text never overlaps them
                 int pillW = 46;
                 int pillH = 20;
-                int pillX = contentX + contentW - 18 - pillW;
+                int pillX = contentX + cardW - 8 - pillW;
                 int pillY = y + (cardH - pillH) / 2;
+                int moveW = 76;
+                int moveX = pillX - moveW - 8;
+                int textBudget = Math.max(80, moveX - (contentX + 12) - 10);
+
+                // Top line: clipped mod name + version + compatibility badge (zero overlap)
+                ModCompatibility compat = mod.compatibility();
+                int badgeW = this.textRenderer.getWidth(compat.badgeLabel()) + 10;
+                String verStr = "v" + mod.version();
+                int verW = this.textRenderer.getWidth(verStr);
+                int maxNameW = Math.max(50, textBudget - verW - badgeW - 18);
+                String clippedName = trimToWidth(mod.name(), maxNameW);
+
+                context.drawText(this.textRenderer, clippedName, contentX + 12, y + 8, COL_TEXT_PRIMARY, true);
+                int nameW = this.textRenderer.getWidth(clippedName);
+                context.drawText(this.textRenderer, verStr, contentX + 18 + nameW, y + 8, COL_TEXT_MUTED, false);
+                drawBadge(context, contentX + 24 + nameW + verW, y + 6, compat.badgeLabel(),
+                    compat.badgeTextArgb(), compat.badgeBgArgb());
+
+                // Description & compatibility note
+                context.drawText(this.textRenderer, trimToWidth(mod.description(), textBudget),
+                    contentX + 12, y + 24, COL_TEXT_SECONDARY, false);
+                context.drawText(this.textRenderer, trimToWidth(mod.compatibilityReason(), textBudget),
+                    contentX + 12, y + 39, COL_TEXT_MUTED, false);
 
                 drawTogglePill(context, "hot:" + mod.id(), pillX, pillY, pillW, pillH, active, mod.canHotLoad(), deltaTicks, theme);
                 if (mouseY >= currentTop && mouseY <= listBottom) {
                     hitActions.add(new HitAction(pillX, pillY, pillW, pillH, () -> {
                         RuntimeModEngine.InjectionResult res = engine.toggleHotMod(mod);
-                        setStatus(res.message(), res.success() ? COL_SUCCESS : (res.restartRequired() ? COL_WARN : COL_DANGER));
+                        setStatus(res.message(), res.success() ? (res.worldReloadRecommended() ? COL_WARN : COL_SUCCESS)
+                            : (res.restartRequired() ? COL_WARN : COL_DANGER));
                         refreshLocalLists();
                     }));
-                }
-
-                int moveW = 78;
-                int moveX = pillX - moveW - 8;
-                if (mouseY >= currentTop && mouseY <= listBottom) {
-                    drawActionButton(context, moveX, pillY, moveW, pillH, "Move to /mods", mouseX, mouseY, COL_BORDER_SUBTLE, () -> {
+                    drawActionButton(context, moveX, pillY, moveW, pillH, "Move /mods", mouseX, mouseY, COL_BORDER_SUBTLE, () -> {
                         if (engine.moveHotModToStandard(mod)) {
                             setStatus("Moved " + mod.name() + " to /mods.", COL_SUCCESS);
                             refreshLocalLists();
@@ -512,30 +523,30 @@ public final class AetherLoaderScreen extends Screen {
 
         for (ModrinthProject proj : modrinthResults) {
             if (y + cardH >= listTop && y <= listBottom) {
-                boolean hovered = isInside(mouseX, mouseY, contentX, y, contentW - 10, cardH)
+                int cardW = contentW - 10;
+                boolean hovered = isInside(mouseX, mouseY, contentX, y, cardW, cardH)
                     && mouseY >= listTop && mouseY <= listBottom;
-                context.fill(contentX, y, contentX + contentW - 10, y + cardH, hovered ? COL_CARD_HOVER : COL_CARD_BG);
-                drawOutline(context, contentX, y, contentW - 10, cardH, hovered ? theme.secondary() : COL_BORDER_SUBTLE);
+                context.fill(contentX, y, contentX + cardW, y + cardH, hovered ? COL_CARD_HOVER : COL_CARD_BG);
+                drawOutline(context, contentX, y, cardW, cardH, hovered ? theme.secondary() : COL_BORDER_SUBTLE);
 
-                // Monogram icon badge
-                context.fill(contentX + 10, y + 10, contentX + 46, y + 46, theme.glow());
-                drawOutline(context, contentX + 10, y + 10, 36, 36, theme.secondary());
+                context.fill(contentX + 10, y + 11, contentX + 46, y + 47, theme.glow());
+                drawOutline(context, contentX + 10, y + 11, 36, 36, theme.secondary());
                 String initial = proj.title().isEmpty() ? "?" : proj.title().substring(0, 1).toUpperCase(Locale.ROOT);
-                context.drawText(this.textRenderer, initial, contentX + 25, y + 24, theme.primary(), true);
+                context.drawText(this.textRenderer, initial, contentX + 25, y + 25, theme.primary(), true);
 
-                // Title, author, downloads
-                context.drawText(this.textRenderer, proj.title(), contentX + 56, y + 9, COL_TEXT_PRIMARY, true);
+                int btnW = 100;
+                int btnH = 22;
+                int btnX = contentX + cardW - 8 - btnW;
+                int btnY = y + (cardH - btnH) / 2;
+                int textBudget = Math.max(80, btnX - (contentX + 56) - 10);
+
+                context.drawText(this.textRenderer, trimToWidth(proj.title(), textBudget), contentX + 56, y + 9, COL_TEXT_PRIMARY, true);
                 String meta = "by " + proj.author() + "  •  " + proj.formattedDownloads() + " downloads";
-                context.drawText(this.textRenderer, meta, contentX + 56, y + 23, COL_TEXT_MUTED, false);
-                context.drawText(this.textRenderer, trimToWidth(proj.description(), contentW - 210),
+                context.drawText(this.textRenderer, trimToWidth(meta, textBudget), contentX + 56, y + 23, COL_TEXT_MUTED, false);
+                context.drawText(this.textRenderer, trimToWidth(proj.description(), textBudget),
                     contentX + 56, y + 38, COL_TEXT_SECONDARY, false);
 
-                // Install & Apply button
                 boolean busy = installingProjectIds.contains(proj.projectId());
-                int btnW = 104;
-                int btnH = 22;
-                int btnX = contentX + contentW - 18 - btnW;
-                int btnY = y + (cardH - btnH) / 2;
                 String btnText = busy ? "Installing..." : "Install & Apply";
 
                 if (mouseY >= listTop && mouseY <= listBottom) {
@@ -559,7 +570,9 @@ public final class AetherLoaderScreen extends Screen {
                                                 setStatus("Install error: " + err.getMessage(), COL_DANGER);
                                             } else if (res != null) {
                                                 setStatus(res.message(),
-                                                    res.success() ? (res.restartRequired() ? COL_WARN : COL_SUCCESS) : COL_DANGER);
+                                                    res.success()
+                                                        ? ((res.restartRequired() || res.worldReloadRecommended()) ? COL_WARN : COL_SUCCESS)
+                                                        : COL_DANGER);
                                             }
                                         });
                                     }
@@ -595,28 +608,36 @@ public final class AetherLoaderScreen extends Screen {
 
         for (ScannedModInfo mod : filtered) {
             if (y + cardH >= listTop && y <= listBottom) {
-                boolean hovered = isInside(mouseX, mouseY, contentX, y, contentW - 10, cardH)
+                int cardW = contentW - 10;
+                boolean hovered = isInside(mouseX, mouseY, contentX, y, cardW, cardH)
                     && mouseY >= listTop && mouseY <= listBottom;
-                context.fill(contentX, y, contentX + contentW - 10, y + cardH, hovered ? COL_CARD_HOVER : COL_CARD_BG);
-                drawOutline(context, contentX, y, contentW - 10, cardH, mod.enabled() ? COL_BORDER_SUBTLE : 0xFF332228);
-
-                int titleColor = mod.enabled() ? COL_TEXT_PRIMARY : COL_TEXT_MUTED;
-                context.drawText(this.textRenderer, mod.name(), contentX + 12, y + 8, titleColor, true);
-                int nameW = this.textRenderer.getWidth(mod.name());
-                context.drawText(this.textRenderer, "v" + mod.version(), contentX + 18 + nameW, y + 8, COL_TEXT_MUTED, false);
-
-                ModCompatibility compat = mod.compatibility();
-                int badgeX = contentX + 26 + nameW + this.textRenderer.getWidth("v" + mod.version());
-                drawBadge(context, badgeX, y + 6, compat.badgeLabel(), compat.badgeTextArgb(), compat.badgeBgArgb());
-
-                context.drawText(this.textRenderer, trimToWidth(mod.fileName() + "  •  " + mod.description(), contentW - 120),
-                    contentX + 12, y + 28, COL_TEXT_SECONDARY, false);
+                context.fill(contentX, y, contentX + cardW, y + cardH, hovered ? COL_CARD_HOVER : COL_CARD_BG);
+                drawOutline(context, contentX, y, cardW, cardH, mod.enabled() ? COL_BORDER_SUBTLE : 0xFF332228);
 
                 int pillW = 46;
                 int pillH = 20;
-                int pillX = contentX + contentW - 18 - pillW;
+                int pillX = contentX + cardW - 8 - pillW;
                 int pillY = y + (cardH - pillH) / 2;
-                boolean isSelf = "aetherloader".equalsIgnoreCase(mod.id());
+                int textBudget = Math.max(80, pillX - (contentX + 12) - 10);
+
+                ModCompatibility compat = mod.compatibility();
+                int badgeW = this.textRenderer.getWidth(compat.badgeLabel()) + 10;
+                String verStr = "v" + mod.version();
+                int verW = this.textRenderer.getWidth(verStr);
+                int maxNameW = Math.max(50, textBudget - verW - badgeW - 18);
+                String clippedName = trimToWidth(mod.name(), maxNameW);
+
+                int titleColor = mod.enabled() ? COL_TEXT_PRIMARY : COL_TEXT_MUTED;
+                context.drawText(this.textRenderer, clippedName, contentX + 12, y + 8, titleColor, true);
+                int nameW = this.textRenderer.getWidth(clippedName);
+                context.drawText(this.textRenderer, verStr, contentX + 18 + nameW, y + 8, COL_TEXT_MUTED, false);
+                drawBadge(context, contentX + 24 + nameW + verW, y + 6, compat.badgeLabel(),
+                    compat.badgeTextArgb(), compat.badgeBgArgb());
+
+                context.drawText(this.textRenderer, trimToWidth(mod.fileName() + "  •  " + mod.description(), textBudget),
+                    contentX + 12, y + 28, COL_TEXT_SECONDARY, false);
+
+                boolean isSelf = "modswitcher".equalsIgnoreCase(mod.id()) || "aetherloader".equalsIgnoreCase(mod.id());
                 drawTogglePill(context, "std:" + mod.fileName(), pillX, pillY, pillW, pillH, mod.enabled(), !isSelf, deltaTicks, theme);
 
                 if (!isSelf && mouseY >= listTop && mouseY <= listBottom) {
@@ -641,7 +662,6 @@ public final class AetherLoaderScreen extends Screen {
         int rightW = contentW - leftW - 10;
         int panelH = listBottom - listTop;
 
-        // Left file browser
         context.fill(contentX, listTop, contentX + leftW, listBottom, COL_CARD_BG);
         drawOutline(context, contentX, listTop, leftW, panelH, COL_BORDER_SUBTLE);
 
@@ -676,7 +696,6 @@ public final class AetherLoaderScreen extends Screen {
         }
         context.disableScissor();
 
-        // Right inline config editor
         context.fill(rightX, listTop, rightX + rightW, listBottom, COL_INPUT_BG);
         drawOutline(context, rightX, listTop, rightW, panelH, COL_BORDER_SUBTLE);
 
@@ -686,19 +705,17 @@ public final class AetherLoaderScreen extends Screen {
             return;
         }
 
-        // Toolbar above editor lines
         context.fill(rightX + 1, listTop + 1, rightX + rightW - 1, listTop + 26, COL_CARD_BG);
         String fileTitle = selectedConfigFile.getFileName().toString() + (configDirty ? " *" : "");
-        context.drawText(this.textRenderer, trimToWidth(fileTitle, rightW - 180), rightX + 8, listTop + 9, COL_TEXT_PRIMARY, true);
+        context.drawText(this.textRenderer, trimToWidth(fileTitle, rightW - 154), rightX + 8, listTop + 9, COL_TEXT_PRIMARY, true);
 
-        drawActionButton(context, rightX + rightW - 74, listTop + 4, 68, 18, "Open OS", mouseX, mouseY, COL_BORDER_SUBTLE, () -> {
+        drawActionButton(context, rightX + rightW - 72, listTop + 4, 66, 18, "Open OS", mouseX, mouseY, COL_BORDER_SUBTLE, () -> {
             Util.getOperatingSystem().open(selectedConfigFile);
             setStatus("Opened " + selectedConfigFile.getFileName() + " in system editor.", COL_SUCCESS);
         });
-        drawActionButton(context, rightX + rightW - 140, listTop + 4, 60, 18, "Save", mouseX, mouseY,
+        drawActionButton(context, rightX + rightW - 138, listTop + 4, 60, 18, "Save", mouseX, mouseY,
             configDirty ? COL_SUCCESS : COL_BORDER_SUBTLE, this::saveCurrentConfigFile);
 
-        // Editable lines
         int editorTop = listTop + 30;
         int lineH = 14;
         context.enableScissor(rightX + 2, editorTop, rightX + rightW - 2, listBottom - 2);
@@ -728,87 +745,114 @@ public final class AetherLoaderScreen extends Screen {
     }
 
     private void renderSettingsTab(DrawContext context, int mouseX, int mouseY, AetherConfig.AccentTheme theme) {
-        int y = contentY + 26;
+        int y = contentY + 24;
 
-        // 1. Keybind Capture Card
-        int kbH = 44;
+        // 1. Zero-Flag Instrumentation Agent Status Card
+        boolean attached = ZeroFlagAgentAttacher.isAttached();
+        int agentH = 40;
+        context.fill(contentX, y, contentX + contentW, y + agentH, COL_CARD_BG);
+        drawOutline(context, contentX, y, contentW, agentH, attached ? COL_SUCCESS : COL_WARN);
+        context.drawText(this.textRenderer, "Zero-Flag JVM Instrumentation Agent", contentX + 12, y + 7, COL_TEXT_PRIMARY, true);
+        String agentBanner = ZeroFlagAgentAttacher.getStatusBanner();
+        int retryW = attached ? 0 : 94;
+        context.drawText(this.textRenderer, trimToWidth(agentBanner, contentW - retryW - 28),
+            contentX + 12, y + 22, attached ? COL_SUCCESS : COL_WARN, false);
+        if (!attached) {
+            drawActionButton(context, contentX + contentW - retryW - 10, y + 9, retryW, 22, "Retry Attach",
+                mouseX, mouseY, theme.primary(), () -> {
+                    setStatus("Attaching zero-flag JVM agent out-of-process...", theme.primary());
+                    CompletableFuture.runAsync(() -> ZeroFlagAgentAttacher.ensureAttached(engine))
+                        .thenRun(() -> {
+                            if (this.client != null) {
+                                this.client.execute(() -> setStatus(ZeroFlagAgentAttacher.getStatusBanner(),
+                                    ZeroFlagAgentAttacher.isAttached() ? COL_SUCCESS : COL_WARN));
+                            }
+                        });
+                });
+        }
+        y += agentH + 8;
+
+        // 2. Keybind Capture Card
+        int kbH = 38;
         context.fill(contentX, y, contentX + contentW, y + kbH, COL_CARD_BG);
         drawOutline(context, contentX, y, contentW, kbH, capturingKeybind ? theme.primary() : COL_BORDER_SUBTLE);
-        context.drawText(this.textRenderer, "GUI Open Keybind", contentX + 12, y + 8, COL_TEXT_PRIMARY, true);
-        context.drawText(this.textRenderer, "Also configurable in Minecraft Controls -> Key Binds (or /aetherloader)",
-            contentX + 12, y + 23, COL_TEXT_MUTED, false);
-
         String boundName = AetherLoaderClient.getOpenGuiKey().getBoundKeyLocalizedText().getString();
         String kbLabel = capturingKeybind ? "> Press any key... <" : boundName;
-        int kbBtnW = Math.max(108, this.textRenderer.getWidth(kbLabel) + 20);
-        drawActionButton(context, contentX + contentW - kbBtnW - 12, y + 11, kbBtnW, 22, kbLabel, mouseX, mouseY,
+        int kbBtnW = Math.max(96, this.textRenderer.getWidth(kbLabel) + 18);
+        context.drawText(this.textRenderer, "GUI Open Keybind", contentX + 12, y + 7, COL_TEXT_PRIMARY, true);
+        context.drawText(this.textRenderer, trimToWidth("Also in Controls -> Key Binds (or /modswitcher)", contentW - kbBtnW - 30),
+            contentX + 12, y + 21, COL_TEXT_MUTED, false);
+        drawActionButton(context, contentX + contentW - kbBtnW - 10, y + 8, kbBtnW, 22, kbLabel, mouseX, mouseY,
             capturingKeybind ? COL_WARN : theme.primary(), () -> {
                 this.capturingKeybind = !this.capturingKeybind;
-                setStatus(capturingKeybind ? "Press any key to rebind AetherLoader (ESC to cancel)." : "Keybind capture cancelled.",
+                setStatus(capturingKeybind ? "Press any key to rebind ModSwitcher (ESC to cancel)." : "Keybind capture cancelled.",
                     theme.primary());
             });
-        y += kbH + 10;
+        y += kbH + 8;
 
-        // 2. Accent Theme Selector & Behavior Toggles
-        int themeH = 50;
+        // 3. Accent Theme Selector
+        int themeH = 44;
         context.fill(contentX, y, contentX + contentW, y + themeH, COL_CARD_BG);
         drawOutline(context, contentX, y, contentW, themeH, COL_BORDER_SUBTLE);
-        context.drawText(this.textRenderer, "UI Accent Theme", contentX + 12, y + 8, COL_TEXT_PRIMARY, true);
+        context.drawText(this.textRenderer, "UI Accent Theme", contentX + 12, y + 6, COL_TEXT_PRIMARY, true);
 
         int tx = contentX + 12;
         for (AetherConfig.AccentTheme preset : AetherConfig.AccentTheme.values()) {
             boolean sel = preset == theme;
-            int tw = this.textRenderer.getWidth(preset.displayName()) + 24;
-            context.fill(tx, y + 23, tx + tw, y + 42, sel ? preset.glow() : COL_INPUT_BG);
-            drawOutline(context, tx, y + 23, tw, 19, sel ? preset.primary() : COL_BORDER_SUBTLE);
-            context.fill(tx + 5, y + 28, tx + 13, y + 36, preset.primary());
-            context.drawText(this.textRenderer, preset.displayName(), tx + 18, y + 29, COL_TEXT_PRIMARY, false);
+            int tw = this.textRenderer.getWidth(preset.displayName()) + 22;
+            if (tx + tw > contentX + contentW - 8) {
+                break;
+            }
+            context.fill(tx, y + 20, tx + tw, y + 38, sel ? preset.glow() : COL_INPUT_BG);
+            drawOutline(context, tx, y + 20, tw, 18, sel ? preset.primary() : COL_BORDER_SUBTLE);
+            context.fill(tx + 5, y + 25, tx + 12, y + 32, preset.primary());
+            context.drawText(this.textRenderer, preset.displayName(), tx + 16, y + 25, COL_TEXT_PRIMARY, false);
             AetherConfig.AccentTheme picked = preset;
-            hitActions.add(new HitAction(tx, y + 23, tw, 19, () -> {
+            hitActions.add(new HitAction(tx, y + 20, tw, 18, () -> {
                 config.setTheme(picked);
                 setStatus("Switched accent theme to " + picked.displayName() + ".", picked.primary());
             }));
-            tx += tw + 8;
+            tx += tw + 6;
         }
-        y += themeH + 10;
+        y += themeH + 8;
 
-        // 3. Live JVM Memory Usage Bar
+        // 4. Live JVM Memory Usage Bar
         Runtime rt = Runtime.getRuntime();
         long maxMb = Math.max(1, rt.maxMemory() / (1024 * 1024));
         long totalMb = rt.totalMemory() / (1024 * 1024);
         long usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
         double pct = Math.min(1.0, (double) usedMb / maxMb);
 
-        int memH = 44;
+        int memH = 38;
         context.fill(contentX, y, contentX + contentW, y + memH, COL_CARD_BG);
         drawOutline(context, contentX, y, contentW, memH, COL_BORDER_SUBTLE);
-        context.drawText(this.textRenderer, "Live JVM Memory Diagnostics", contentX + 12, y + 8, COL_TEXT_PRIMARY, true);
-        String memStats = String.format("%d MB used / %d MB allocated / %d MB max (%.0f%%)", usedMb, totalMb, maxMb, pct * 100.0);
+        context.drawText(this.textRenderer, "Live JVM Memory", contentX + 12, y + 7, COL_TEXT_PRIMARY, true);
+        String memStats = String.format("%d / %d MB (max %d MB, %.0f%%)", usedMb, totalMb, maxMb, pct * 100.0);
         int sw = this.textRenderer.getWidth(memStats);
-        context.drawText(this.textRenderer, memStats, contentX + contentW - sw - 12, y + 8, COL_TEXT_SECONDARY, false);
+        context.drawText(this.textRenderer, memStats, contentX + contentW - sw - 12, y + 7, COL_TEXT_SECONDARY, false);
 
         int barX = contentX + 12;
-        int barY = y + 24;
+        int barY = y + 21;
         int barW = contentW - 24;
-        context.fill(barX, barY, barX + barW, barY + 10, COL_INPUT_BG);
+        context.fill(barX, barY, barX + barW, barY + 9, COL_INPUT_BG);
         int fillW = (int) (barW * pct);
         int barCol = pct > 0.85 ? COL_DANGER : (pct > 0.65 ? COL_WARN : theme.primary());
-        context.fill(barX, barY, barX + fillW, barY + 10, barCol);
-        drawOutline(context, barX, barY, barW, 10, COL_BORDER_SUBTLE);
-        y += memH + 10;
+        context.fill(barX, barY, barX + fillW, barY + 9, barCol);
+        drawOutline(context, barX, barY, barW, 9, COL_BORDER_SUBTLE);
+        y += memH + 8;
 
-        // 4. Live Injection Diagnostics Log
-        int logH = Math.max(60, listBottom - y);
+        // 5. Live Mixin Retransformation & Sandbox Log
+        int logH = Math.max(52, listBottom - y);
         context.fill(contentX, y, contentX + contentW, y + logH, COL_INPUT_BG);
         drawOutline(context, contentX, y, contentW, logH, COL_BORDER_SUBTLE);
-        context.drawText(this.textRenderer, "Live Injection & Sandbox Log", contentX + 10, y + 7, COL_TEXT_PRIMARY, true);
-        drawActionButton(context, contentX + contentW - 70, y + 4, 62, 16, "Clear Logs", mouseX, mouseY, COL_BORDER_SUBTLE,
+        context.drawText(this.textRenderer, "Live Retransformation & Sandbox Log", contentX + 10, y + 6, COL_TEXT_PRIMARY, true);
+        drawActionButton(context, contentX + contentW - 68, y + 3, 62, 16, "Clear Logs", mouseX, mouseY, COL_BORDER_SUBTLE,
             engine::clearDiagnosticsLog);
 
         List<RuntimeModEngine.LogEntry> logs = engine.getDiagnosticsLog();
-        int logTop = y + 24;
+        int logTop = y + 22;
         int rowH = 12;
-        int viewH = Math.max(20, (y + logH - 4) - logTop);
+        int viewH = Math.max(16, (y + logH - 4) - logTop);
         int totalLogH = logs.size() * rowH;
         maxScroll = Math.max(0, totalLogH - viewH);
         scrollOffset = Math.max(0, Math.min(scrollOffset, maxScroll));
@@ -828,19 +872,20 @@ public final class AetherLoaderScreen extends Screen {
     private void renderFooter(DrawContext context, int mouseX, int mouseY, AetherConfig.AccentTheme theme) {
         int footerY = shellY + shellH - 24;
         context.fill(contentX, footerY, contentX + contentW, footerY + 1, COL_BORDER_SUBTLE);
-        context.drawText(this.textRenderer, trimToWidth(statusMessage, contentW - 140), contentX, footerY + 7, statusColor, false);
-
-        String stats = "Active HotMods: " + engine.getActiveHotMods().size();
+        String stats = "Active Live: " + engine.getActiveHotMods().size();
         int sw = this.textRenderer.getWidth(stats);
+        context.drawText(this.textRenderer, trimToWidth(statusMessage, contentW - sw - 16), contentX, footerY + 7, statusColor, false);
         context.drawText(this.textRenderer, stats, contentX + contentW - sw, footerY + 7, theme.primary(), false);
     }
 
     private void renderEmptyState(DrawContext context, int topY, String title, String subtitle) {
         int midY = topY + Math.max(20, (listBottom - topY) / 2 - 14);
-        int tw = this.textRenderer.getWidth(title);
-        int sw = this.textRenderer.getWidth(subtitle);
-        context.drawText(this.textRenderer, title, contentX + (contentW - tw) / 2, midY, COL_TEXT_PRIMARY, true);
-        context.drawText(this.textRenderer, subtitle, contentX + (contentW - sw) / 2, midY + 16, COL_TEXT_MUTED, false);
+        String t = trimToWidth(title, contentW - 20);
+        String s = trimToWidth(subtitle, contentW - 20);
+        int tw = this.textRenderer.getWidth(t);
+        int sw = this.textRenderer.getWidth(s);
+        context.drawText(this.textRenderer, t, contentX + (contentW - tw) / 2, midY, COL_TEXT_PRIMARY, true);
+        context.drawText(this.textRenderer, s, contentX + (contentW - sw) / 2, midY + 16, COL_TEXT_MUTED, false);
     }
 
     private void drawTogglePill(
@@ -896,8 +941,9 @@ public final class AetherLoaderScreen extends Screen {
         boolean hov = isInside(mouseX, mouseY, x, y, w, h);
         context.fill(x, y, x + w, y + h, hov ? COL_CARD_HOVER : COL_CARD_BG);
         drawOutline(context, x, y, w, h, hov ? accentBorder : COL_BORDER_SUBTLE);
-        int lw = this.textRenderer.getWidth(label);
-        context.drawText(this.textRenderer, label, x + (w - lw) / 2, y + (h - 8) / 2, COL_TEXT_PRIMARY, false);
+        String clipped = trimToWidth(label, w - 6);
+        int lw = this.textRenderer.getWidth(clipped);
+        context.drawText(this.textRenderer, clipped, x + (w - lw) / 2, y + (h - 8) / 2, COL_TEXT_PRIMARY, false);
         hitActions.add(new HitAction(x, y, w, h, onClick));
     }
 
@@ -987,7 +1033,9 @@ public final class AetherLoaderScreen extends Screen {
                     this.client.execute(() -> {
                         RuntimeModEngine.InjectionResult res = engine.importJar(jarPath, toHotMods, config.isAutoInjectOnInstall());
                         refreshLocalLists();
-                        setStatus(res.message(), res.success() ? (res.restartRequired() ? COL_WARN : COL_SUCCESS) : COL_DANGER);
+                        setStatus(res.message(), res.success()
+                            ? ((res.restartRequired() || res.worldReloadRecommended()) ? COL_WARN : COL_SUCCESS)
+                            : COL_DANGER);
                     });
                 }
             } catch (Throwable t) {
@@ -1057,7 +1105,6 @@ public final class AetherLoaderScreen extends Screen {
     public boolean keyPressed(KeyInput input) {
         int keyCode = input.key();
 
-        // Live keybind capture mode in Settings tab
         if (capturingKeybind) {
             if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
                 capturingKeybind = false;
@@ -1071,11 +1118,10 @@ public final class AetherLoaderScreen extends Screen {
                 this.client.options.write();
             }
             capturingKeybind = false;
-            setStatus("Rebound AetherLoader GUI key to " + newKey.getLocalizedText().getString() + ".", COL_SUCCESS);
+            setStatus("Rebound ModSwitcher GUI key to " + newKey.getLocalizedText().getString() + ".", COL_SUCCESS);
             return true;
         }
 
-        // Inline config line editing
         if (activeTab == Tab.CONFIG_EDITOR && configEditLine >= 0 && configEditLine < configLines.size()) {
             if (keyCode == GLFW.GLFW_KEY_BACKSPACE) {
                 String cur = configLines.get(configEditLine);
@@ -1097,7 +1143,6 @@ public final class AetherLoaderScreen extends Screen {
             }
         }
 
-        // Search input editing
         if (searchFocused) {
             if (keyCode == GLFW.GLFW_KEY_BACKSPACE && !searchQuery.isEmpty()) {
                 searchQuery = searchQuery.substring(0, searchQuery.length() - 1);
