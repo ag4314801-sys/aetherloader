@@ -23,7 +23,7 @@ import java.util.concurrent.CompletableFuture;
 public final class AetherLoaderClient implements ClientModInitializer {
 
     public static final String MOD_ID = "modswitcher";
-    public static final String MOD_VERSION = "1.2.0";
+    public static final String MOD_VERSION = "1.2.1";
     public static final KeyBinding.Category KEY_CATEGORY = KeyBinding.Category.create(Identifier.of("aetherloader", "general"));
 
     private static KeyBinding openGuiKey;

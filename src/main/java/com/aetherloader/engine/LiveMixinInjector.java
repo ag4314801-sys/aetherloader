@@ -230,6 +230,8 @@ public final class LiveMixinInjector {
 
         // Bind IMixinService & ReferenceMapper in DEFAULT phase and harvest resolved Intermediary targets
         Set<String> resolvedFromConfigs = forceMixinProcessorActivateConfigs(new HashSet<>(registeredConfigs));
+        engine.log(RuntimeModEngine.LogLevel.INFO,
+            "Resolved Mixin targets for " + mod.name() + ": " + resolvedFromConfigs);
         candidateTargets.addAll(resolvedFromConfigs);
 
         // Clear stale ClassInfo metadata cache for every candidate & resolved Intermediary target
@@ -543,6 +545,9 @@ public final class LiveMixinInjector {
                 }
             }
 
+            // 1b. Unlock SpongePowered Mixin's frozen post-startup MixinProcessor (lock / locked boolean fields)
+            unlockMixinProcessor(processor);
+
             // 2. Run selectConfigs and prepareConfigs on MixinProcessor for DEFAULT phase
             for (Method m : processor.getClass().getDeclaredMethods()) {
                 if ("selectConfigs".equals(m.getName()) && m.getParameterCount() == 1) {
@@ -592,6 +597,26 @@ public final class LiveMixinInjector {
             engine.log(RuntimeModEngine.LogLevel.WARN, "MixinConfig refmap bind note: " + t.getMessage());
         }
         return resolvedTargets;
+    }
+
+    private static void unlockMixinProcessor(Object processor) {
+        if (processor == null) {
+            return;
+        }
+        Class<?> cur = processor.getClass();
+        while (cur != null) {
+            for (Field f : cur.getDeclaredFields()) {
+                String fname = f.getName().toLowerCase();
+                if ((f.getType() == boolean.class || f.getType() == Boolean.class)
+                    && (fname.equals("lock") || fname.equals("locked") || fname.contains("lock"))) {
+                    try {
+                        f.setAccessible(true);
+                        f.set(processor, false);
+                    } catch (Throwable ignored) {}
+                }
+            }
+            cur = cur.getSuperclass();
+        }
     }
 
     private static void alignConfigEnvironment(Object mixinConfig, MixinEnvironment targetEnv) {
