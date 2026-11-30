@@ -10,11 +10,13 @@ import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.IntInsnNode;
+import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
-import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -30,20 +32,13 @@ import java.util.jar.JarOutputStream;
 
 /**
  * ASM bytecode post-processor that eliminates JVM Instrumentation#retransformClasses
- * schema-change errors ("attempted to add a method/field").
- *
- * Compares the Mixin-transformed ClassNode against the original pristine ClassNode:
- *  - Extracts any newly added Mixin methods (handler$..., @Unique) and newly added fields
- *    into a companion trampoline class:
- *      com.aetherloader.trampoline.<TargetSimpleName>$Trampoline_<counter>
- *  - Rewrites INVOKESPECIAL / INVOKEVIRTUAL / GETFIELD / PUTFIELD references to those
- *    moved members into INVOKESTATIC / GETSTATIC / PUTSTATIC on the trampoline class.
- *  - Keeps the target Minecraft class's exact original field & method signatures intact
- *    (only method bodies change), so retransformClasses succeeds without
- *    UnsupportedOperationException.
+ * schema-change errors ("attempted to add a method/field") AND prevents IllegalAccessError
+ * when moved Mixin handler$ methods access private/protected @Shadow fields or methods
+ * on the target Minecraft class.
  */
 public final class LiveMixinTrampolineRewriter {
 
+    private static final String REFLECTIVE_ACCESS_OWNER = "com/aetherloader/engine/LiveMixinReflectiveAccess";
     private static final AtomicInteger TRAMPOLINE_COUNTER = new AtomicInteger(0);
 
     public record RewriteResult(
@@ -95,7 +90,6 @@ public final class LiveMixinTrampolineRewriter {
             }
         }
 
-        // No schema change: return Mixin bytes as-is
         if (addedMethods.isEmpty() && addedFields.isEmpty()) {
             return new RewriteResult(mixinTransformedBytes, null, 0, 0);
         }
@@ -157,22 +151,28 @@ public final class LiveMixinTrampolineRewriter {
         }
         modNode.methods.removeAll(addedMethods);
 
-        // 3. Rewrite references inside remaining target methods AND inside moved trampoline methods
+        // 3. Rewrite calls inside target class (only calls to moved methods/fields)
         for (MethodNode m : modNode.methods) {
-            rewriteMethodInstructions(m, targetOwner, trampolineInternal, movedMethodMap, movedFieldMap);
+            rewriteMethodInstructions(m, targetOwner, trampolineInternal, movedMethodMap, movedFieldMap, false);
         }
+        // 4. Rewrite calls inside trampoline class (moved members AND @Shadow accesses on targetOwner)
         for (MethodNode m : trampoline.methods) {
-            rewriteMethodInstructions(m, targetOwner, trampolineInternal, movedMethodMap, movedFieldMap);
+            rewriteMethodInstructions(m, targetOwner, trampolineInternal, movedMethodMap, movedFieldMap, true);
         }
 
-        // 4. Emit and load trampoline class into target ClassLoader (KnotClassLoader)
-        ClassWriter trampWriter = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        // 5. Emit and load trampoline class into target ClassLoader (KnotClassLoader)
+        ClassWriter trampWriter = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES) {
+            @Override
+            protected ClassLoader getClassLoader() {
+                return targetLoader != null ? targetLoader : Thread.currentThread().getContextClassLoader();
+            }
+        };
         trampoline.accept(trampWriter);
         byte[] trampolineBytes = trampWriter.toByteArray();
         String trampolineDotted = trampolineInternal.replace('/', '.');
         defineTrampolineClass(trampolineDotted, trampolineInternal, trampolineBytes, targetLoader, trampolineDir, injector);
 
-        // 5. Emit schema-clean target class bytes (exact original fields & method signatures)
+        // 6. Emit schema-clean target class bytes (exact original fields & method signatures)
         ClassWriter targetWriter = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         modNode.accept(targetWriter);
         byte[] cleanTargetBytes = targetWriter.toByteArray();
@@ -191,12 +191,17 @@ public final class LiveMixinTrampolineRewriter {
         String targetOwner,
         String trampolineInternal,
         Map<String, MovedMethod> movedMethods,
-        Map<String, MovedField> movedFields
+        Map<String, MovedField> movedFields,
+        boolean insideTrampoline
     ) {
         if (method.instructions == null) {
             return;
         }
-        for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+        // Snapshot list so we can replace instructions safely without skipping or looping
+        AbstractInsnNode[] snapshot = method.instructions.toArray();
+        int nextTempLocal = Math.max(method.maxLocals, Type.getArgumentsAndReturnSizes(method.desc) >> 2) + 4;
+
+        for (AbstractInsnNode insn : snapshot) {
             if (insn instanceof MethodInsnNode minsn && targetOwner.equals(minsn.owner)) {
                 MovedMethod moved = movedMethods.get(minsn.name + minsn.desc);
                 if (moved != null) {
@@ -205,6 +210,9 @@ public final class LiveMixinTrampolineRewriter {
                     minsn.name = moved.newName();
                     minsn.desc = moved.staticDesc();
                     minsn.itf = false;
+                } else if (insideTrampoline && !"<init>".equals(minsn.name) && !"<clinit>".equals(minsn.name)) {
+                    // Rewrite @Shadow / private method call on targetOwner via LiveMixinReflectiveAccess
+                    nextTempLocal = rewriteTargetMethodToReflective(method, minsn, targetOwner, nextTempLocal);
                 }
             } else if (insn instanceof FieldInsnNode finsn && targetOwner.equals(finsn.owner)) {
                 MovedField moved = movedFields.get(finsn.name + ":" + finsn.desc);
@@ -221,7 +229,6 @@ public final class LiveMixinTrampolineRewriter {
                             false
                         );
                         method.instructions.set(finsn, call);
-                        insn = call;
                     } else if (op == Opcodes.PUTFIELD) {
                         MethodInsnNode call = new MethodInsnNode(
                             Opcodes.INVOKESTATIC,
@@ -231,10 +238,197 @@ public final class LiveMixinTrampolineRewriter {
                             false
                         );
                         method.instructions.set(finsn, call);
-                        insn = call;
                     }
+                } else if (insideTrampoline) {
+                    // Rewrite @Shadow / private field access on targetOwner via LiveMixinReflectiveAccess
+                    nextTempLocal = rewriteTargetFieldToReflective(method, finsn, targetOwner, nextTempLocal);
                 }
             }
+        }
+        method.maxLocals = Math.max(method.maxLocals, nextTempLocal + 4);
+    }
+
+    private static int rewriteTargetFieldToReflective(
+        MethodNode method,
+        FieldInsnNode finsn,
+        String targetOwner,
+        int tempLocal
+    ) {
+        int op = finsn.getOpcode();
+        Type fieldType = Type.getType(finsn.desc);
+        InsnList rep = new InsnList();
+
+        if (op == Opcodes.GETSTATIC) {
+            rep.add(new InsnNode(Opcodes.ACONST_NULL));
+            rep.add(new LdcInsnNode(targetOwner));
+            rep.add(new LdcInsnNode(finsn.name));
+            rep.add(new MethodInsnNode(Opcodes.INVOKESTATIC, REFLECTIVE_ACCESS_OWNER, "getField",
+                "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", false));
+            emitUnboxOrCast(rep, fieldType);
+        } else if (op == Opcodes.GETFIELD) {
+            // Stack: [instance]
+            rep.add(new LdcInsnNode(targetOwner));
+            rep.add(new LdcInsnNode(finsn.name));
+            rep.add(new MethodInsnNode(Opcodes.INVOKESTATIC, REFLECTIVE_ACCESS_OWNER, "getField",
+                "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", false));
+            emitUnboxOrCast(rep, fieldType);
+        } else if (op == Opcodes.PUTSTATIC) {
+            // Stack: [value]
+            emitBoxIfPrimitive(rep, fieldType);
+            int valSlot = tempLocal;
+            tempLocal += 1;
+            rep.add(new VarInsnNode(Opcodes.ASTORE, valSlot));
+            rep.add(new InsnNode(Opcodes.ACONST_NULL));
+            rep.add(new LdcInsnNode(targetOwner));
+            rep.add(new LdcInsnNode(finsn.name));
+            rep.add(new VarInsnNode(Opcodes.ALOAD, valSlot));
+            rep.add(new MethodInsnNode(Opcodes.INVOKESTATIC, REFLECTIVE_ACCESS_OWNER, "setField",
+                "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)V", false));
+        } else if (op == Opcodes.PUTFIELD) {
+            // Stack: [instance, value]
+            emitBoxIfPrimitive(rep, fieldType);
+            int valSlot = tempLocal;
+            int instSlot = tempLocal + 1;
+            tempLocal += 2;
+            rep.add(new VarInsnNode(Opcodes.ASTORE, valSlot));
+            rep.add(new VarInsnNode(Opcodes.ASTORE, instSlot));
+            rep.add(new VarInsnNode(Opcodes.ALOAD, instSlot));
+            rep.add(new LdcInsnNode(targetOwner));
+            rep.add(new LdcInsnNode(finsn.name));
+            rep.add(new VarInsnNode(Opcodes.ALOAD, valSlot));
+            rep.add(new MethodInsnNode(Opcodes.INVOKESTATIC, REFLECTIVE_ACCESS_OWNER, "setField",
+                "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)V", false));
+        }
+
+        method.instructions.insertBefore(finsn, rep);
+        method.instructions.remove(finsn);
+        return tempLocal;
+    }
+
+    private static int rewriteTargetMethodToReflective(
+        MethodNode method,
+        MethodInsnNode minsn,
+        String targetOwner,
+        int tempLocal
+    ) {
+        boolean isStatic = minsn.getOpcode() == Opcodes.INVOKESTATIC;
+        Type[] argTypes = Type.getArgumentTypes(minsn.desc);
+        Type retType = Type.getReturnType(minsn.desc);
+
+        InsnList rep = new InsnList();
+        int[] argSlots = new int[argTypes.length];
+        for (int i = argTypes.length - 1; i >= 0; i--) {
+            emitBoxIfPrimitive(rep, argTypes[i]);
+            argSlots[i] = tempLocal++;
+            rep.add(new VarInsnNode(Opcodes.ASTORE, argSlots[i]));
+        }
+
+        int instSlot = -1;
+        if (!isStatic) {
+            instSlot = tempLocal++;
+            rep.add(new VarInsnNode(Opcodes.ASTORE, instSlot));
+        }
+
+        // Push instance (or null)
+        if (isStatic) {
+            rep.add(new InsnNode(Opcodes.ACONST_NULL));
+        } else {
+            rep.add(new VarInsnNode(Opcodes.ALOAD, instSlot));
+        }
+        rep.add(new LdcInsnNode(targetOwner));
+        rep.add(new LdcInsnNode(minsn.name));
+        rep.add(new LdcInsnNode(minsn.desc));
+
+        // Build Object[argTypes.length]
+        pushInt(rep, argTypes.length);
+        rep.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+        for (int i = 0; i < argTypes.length; i++) {
+            rep.add(new InsnNode(Opcodes.DUP));
+            pushInt(rep, i);
+            rep.add(new VarInsnNode(Opcodes.ALOAD, argSlots[i]));
+            rep.add(new InsnNode(Opcodes.AASTORE));
+        }
+
+        rep.add(new MethodInsnNode(Opcodes.INVOKESTATIC, REFLECTIVE_ACCESS_OWNER, "invokeMethod",
+            "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;",
+            false));
+
+        if (retType.getSort() == Type.VOID) {
+            rep.add(new InsnNode(Opcodes.POP));
+        } else {
+            emitUnboxOrCast(rep, retType);
+        }
+
+        method.instructions.insertBefore(minsn, rep);
+        method.instructions.remove(minsn);
+        return tempLocal;
+    }
+
+    private static void pushInt(InsnList insns, int val) {
+        if (val >= -1 && val <= 5) {
+            insns.add(new InsnNode(Opcodes.ICONST_0 + val));
+        } else if (val >= Byte.MIN_VALUE && val <= Byte.MAX_VALUE) {
+            insns.add(new IntInsnNode(Opcodes.BIPUSH, val));
+        } else {
+            insns.add(new IntInsnNode(Opcodes.SIPUSH, val));
+        }
+    }
+
+    private static void emitBoxIfPrimitive(InsnList insns, Type t) {
+        switch (t.getSort()) {
+            case Type.BOOLEAN -> insns.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false));
+            case Type.BYTE -> insns.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;", false));
+            case Type.CHAR -> insns.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Character", "valueOf", "(C)Ljava/lang/Character;", false));
+            case Type.SHORT -> insns.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Short", "valueOf", "(S)Ljava/lang/Short;", false));
+            case Type.INT -> insns.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false));
+            case Type.LONG -> insns.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", false));
+            case Type.FLOAT -> insns.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false));
+            case Type.DOUBLE -> insns.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false));
+            default -> {}
+        }
+    }
+
+    private static void emitUnboxOrCast(InsnList insns, Type t) {
+        switch (t.getSort()) {
+            case Type.BOOLEAN -> {
+                insns.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Boolean"));
+                insns.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", "()Z", false));
+            }
+            case Type.BYTE -> {
+                insns.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+                insns.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "byteValue", "()B", false));
+            }
+            case Type.CHAR -> {
+                insns.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Character"));
+                insns.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Character", "charValue", "()C", false));
+            }
+            case Type.SHORT -> {
+                insns.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+                insns.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "shortValue", "()S", false));
+            }
+            case Type.INT -> {
+                insns.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+                insns.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "intValue", "()I", false));
+            }
+            case Type.LONG -> {
+                insns.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+                insns.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "longValue", "()J", false));
+            }
+            case Type.FLOAT -> {
+                insns.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+                insns.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "floatValue", "()F", false));
+            }
+            case Type.DOUBLE -> {
+                insns.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+                insns.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "doubleValue", "()D", false));
+            }
+            case Type.ARRAY -> insns.add(new TypeInsnNode(Opcodes.CHECKCAST, t.getDescriptor()));
+            case Type.OBJECT -> {
+                if (!"java/lang/Object".equals(t.getInternalName())) {
+                    insns.add(new TypeInsnNode(Opcodes.CHECKCAST, t.getInternalName()));
+                }
+            }
+            default -> {}
         }
     }
 
@@ -272,11 +466,6 @@ public final class LiveMixinTrampolineRewriter {
         return mn;
     }
 
-    /**
-     * Defines the companion trampoline class into KnotClassLoader without requiring
-     * --add-opens flags: tries reflective ClassLoader#defineClass first, and falls back
-     * to writing a tiny trampoline JAR and appending it via addJarToFabricClasspath.
-     */
     private static void defineTrampolineClass(
         String dottedName,
         String internalName,
@@ -287,17 +476,13 @@ public final class LiveMixinTrampolineRewriter {
     ) throws Exception {
         ClassLoader cl = targetLoader != null ? targetLoader : Thread.currentThread().getContextClassLoader();
 
-        // 1. Try reflective defineClass if accessible
         try {
             Method define = ClassLoader.class.getDeclaredMethod("defineClass", String.class, byte[].class, int.class, int.class);
             define.setAccessible(true);
             define.invoke(cl, dottedName, bytes, 0, bytes.length);
             return;
-        } catch (Throwable ignored) {
-            // Expected on Java 21 without --add-opens -> use zero-flag trampoline JAR fallback
-        }
+        } catch (Throwable ignored) {}
 
-        // 2. Zero-flag fallback: write single-class JAR and append to KnotClassLoader
         Files.createDirectories(trampolineDir);
         Path jarFile = trampolineDir.resolve(dottedName.substring(dottedName.lastIndexOf('.') + 1) + ".jar");
         try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(jarFile))) {

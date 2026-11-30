@@ -536,6 +536,7 @@ public final class LiveMixinInjector {
                     invokeConfigOnLoad(cfg, service, name, defaultEnv);
                     Object innerMixinConfig = cfg.getConfig();
                     if (innerMixinConfig != null) {
+                        alignConfigEnvironment(innerMixinConfig, defaultEnv);
                         invokeConfigLifecycle(innerMixinConfig, extensions);
                         collectTargetsFromMixinConfig(innerMixinConfig, resolvedTargets);
                     }
@@ -591,6 +592,19 @@ public final class LiveMixinInjector {
             engine.log(RuntimeModEngine.LogLevel.WARN, "MixinConfig refmap bind note: " + t.getMessage());
         }
         return resolvedTargets;
+    }
+
+    private static void alignConfigEnvironment(Object mixinConfig, MixinEnvironment targetEnv) {
+        if (mixinConfig == null || targetEnv == null) {
+            return;
+        }
+        try {
+            Field envField = findDeclaredField(mixinConfig.getClass(), "env");
+            if (envField != null) {
+                envField.setAccessible(true);
+                envField.set(mixinConfig, targetEnv);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void invokeConfigOnLoad(Config cfg, Object service, String name, MixinEnvironment env) {
