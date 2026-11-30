@@ -650,7 +650,16 @@ public final class LiveMixinInjector {
     }
 
     private static void collectTargetsFromRefmap(JsonObject refJson, Set<String> out) {
-        JsonElement mappingsEl = refJson.get("mappings");
+        collectTargetsFromMappingObject(refJson.get("mappings"), out);
+        JsonElement dataEl = refJson.get("data");
+        if (dataEl != null && dataEl.isJsonObject()) {
+            for (Map.Entry<String, JsonElement> nsEntry : dataEl.getAsJsonObject().entrySet()) {
+                collectTargetsFromMappingObject(nsEntry.getValue(), out);
+            }
+        }
+    }
+
+    private static void collectTargetsFromMappingObject(JsonElement mappingsEl, Set<String> out) {
         if (mappingsEl == null || !mappingsEl.isJsonObject()) {
             return;
         }
@@ -663,9 +672,12 @@ public final class LiveMixinInjector {
                     continue;
                 }
                 String mapped = ref.getValue().getAsString();
-                if (mapped.startsWith("L") && mapped.contains(";")) {
-                    String cls = mapped.substring(1, mapped.indexOf(';')).replace('/', '.');
-                    out.add(cls);
+                Matcher m = INTERNAL_CLASS_PATTERN.matcher(mapped);
+                while (m.find()) {
+                    String cls = m.group(1).replace('/', '.');
+                    if (!cls.contains("$$")) {
+                        out.add(cls);
+                    }
                 }
             }
         }

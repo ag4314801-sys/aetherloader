@@ -60,4 +60,12 @@ jar {
     from("LICENSE") {
         rename { "${it}_${inputs.properties.archivesName}" }
     }
+    manifest {
+        attributes(
+            'Premain-Class': 'com.aetherloader.agent.LiveInstrumentAgent',
+            'Agent-Class': 'com.aetherloader.agent.LiveInstrumentAgent',
+            'Can-Retransform-Classes': 'true',
+            'Can-Redefine-Classes': 'true'
+        )
+    }
 }

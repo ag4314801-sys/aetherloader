@@ -13,6 +13,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -24,12 +25,15 @@ import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
 
 /**
- * Automatically attaches JVM Instrumentation once at startup (never retries in any background loop
- * once attached or in STANDARD_FALLBACK):
- * 1. Prioritizes in-process ByteBuddyAgent.install() FIRST.
- * 2. Only falls back to spawning ProcessBuilder (ExternalAttachHelper) if ByteBuddyAgent.install()
- *    throws AND the OS is not Android.
- * 3. If both fail, enters STANDARD_FALLBACK cleanly.
+ * Automatically attaches JVM Instrumentation once at startup:
+ * 1. Detects pre-attached -javaagent (Premain-Class on modswitcher-1.2.0.jar) immediately.
+ * 2. Tries in-process ByteBuddyAgent.install() FIRST.
+ * 3. Tries direct in-process VirtualMachine.attach(selfPid).loadAgent(runtime-agent.jar)
+ *    using a writable JAR inside .minecraft/modswitcher/ (works on Android/MojoLauncher
+ *    with -Djdk.attach.allowAttachSelf=true -XX:+EnableDynamicAgentLoading even when
+ *    ByteBuddy's temp-dir provider fails).
+ * 4. On desktop (!isAndroid()), falls back to spawning ExternalAttachHelper subprocess.
+ * 5. If all fail, enters STANDARD_FALLBACK cleanly without retrying in any background loop.
  */
 public final class ZeroFlagAgentAttacher {
 
@@ -40,7 +44,7 @@ public final class ZeroFlagAgentAttacher {
     }
 
     public static final String STANDARD_MODE_BANNER =
-        "Standard Mode (Add -javaagent or -XX:+EnableDynamicAgentLoading)";
+        "Standard Mode (Add -Djdk.attach.allowAttachSelf=true -XX:+EnableDynamicAgentLoading)";
 
     private static final Logger LOGGER = LoggerFactory.getLogger("ModSwitcher");
 
@@ -103,7 +107,7 @@ public final class ZeroFlagAgentAttacher {
 
     public static String getSidebarBadgeText() {
         return switch (getAttachState()) {
-            case ATTACHED -> "Zero-Flag Agent ON";
+            case ATTACHED -> "Hot-Mixin Agent ON";
             case STANDARD_FALLBACK -> "Standard Mode";
             case PENDING -> "Agent Pending";
         };
@@ -112,19 +116,15 @@ public final class ZeroFlagAgentAttacher {
     public static String getStatusBanner() {
         Instrumentation inst = getInstrumentation();
         if (inst != null) {
-            return "ACTIVE - Zero-Flag Attach Ready (" + getAttachMode()
+            return "ACTIVE - Hot-Mixin Ready (" + getAttachMode()
                 + (inst.isRetransformClassesSupported() ? ", Retransform ON" : "") + ")";
         }
         if (attachState == AttachState.STANDARD_FALLBACK) {
             return STANDARD_MODE_BANNER;
         }
-        return "Attaching zero-flag JVM agent...";
+        return "Attaching JVM instrumentation agent...";
     }
 
-    /**
-     * Runs at most once automatically. Once ATTACHED or STANDARD_FALLBACK is reached,
-     * subsequent automatic calls return immediately with zero overhead.
-     */
     public static synchronized boolean ensureAttached(RuntimeModEngine engine) {
         if (isAttached()) {
             attachState = AttachState.ATTACHED;
@@ -137,9 +137,6 @@ public final class ZeroFlagAgentAttacher {
         return attemptAttachInternal(engine);
     }
 
-    /**
-     * Explicit user-triggered retry from Settings & Logs UI.
-     */
     public static synchronized boolean retryAttach(RuntimeModEngine engine) {
         if (isAttached()) {
             attachState = AttachState.ATTACHED;
@@ -171,12 +168,7 @@ public final class ZeroFlagAgentAttacher {
             log(engine, RuntimeModEngine.LogLevel.INFO, lastFailureDetail);
         }
 
-        // 2. Skip external ProcessBuilder on Android
-        if (isAndroid()) {
-            return enterStandardFallback(engine, "Android JVM detected; skipped external ProcessBuilder attach");
-        }
-
-        // 3. Desktop fallback: generate runtime-agent.jar and attach via external Java subprocess
+        // 2. Build runtime-agent.jar inside writable .minecraft/modswitcher/ (safe on Android)
         Path workDir = FabricLoader.getInstance().getGameDir().resolve("modswitcher");
         Path agentJar = workDir.resolve("runtime-agent.jar");
         Path markerFile = workDir.resolve("agent-status.txt");
@@ -185,12 +177,24 @@ public final class ZeroFlagAgentAttacher {
             Files.createDirectories(workDir);
             Files.deleteIfExists(markerFile);
             buildRuntimeAgentJar(agentJar);
-            log(engine, RuntimeModEngine.LogLevel.INFO,
-                "Generated runtime agent JAR at " + workDir.getFileName() + "/runtime-agent.jar");
         } catch (Exception e) {
             return enterStandardFallback(engine, "Failed to build runtime-agent.jar: " + e.getMessage());
         }
 
+        // 3. Direct in-process VirtualMachine.attach(selfPid) (works on Android/MojoLauncher with allowAttachSelf)
+        if (tryDirectInProcessAttach(agentJar, markerFile, engine)) {
+            attachState = AttachState.ATTACHED;
+            initialAttemptCompleted = true;
+            return true;
+        }
+
+        // 4. Skip external ProcessBuilder on Android
+        if (isAndroid()) {
+            return enterStandardFallback(engine,
+                lastFailureDetail.isBlank() ? "Android JVM blocked self-attach" : lastFailureDetail);
+        }
+
+        // 5. Desktop fallback: external Java subprocess attach
         if (spawnExternalAttachSubprocess(agentJar, markerFile, engine)) {
             attachState = AttachState.ATTACHED;
             initialAttemptCompleted = true;
@@ -200,13 +204,47 @@ public final class ZeroFlagAgentAttacher {
         return enterStandardFallback(engine, lastFailureDetail);
     }
 
+    private static boolean tryDirectInProcessAttach(Path agentJar, Path markerFile, RuntimeModEngine engine) {
+        Object vm = null;
+        try {
+            String pid = String.valueOf(ProcessHandle.current().pid());
+            Class<?> vmClass = Class.forName("com.sun.tools.attach.VirtualMachine");
+            Method attach = vmClass.getMethod("attach", String.class);
+            Method loadAgent = vmClass.getMethod("loadAgent", String.class, String.class);
+            Method detach = vmClass.getMethod("detach");
+
+            vm = attach.invoke(null, pid);
+            loadAgent.invoke(vm, agentJar.toAbsolutePath().toString(),
+                "IN_PROCESS_SELF_ATTACH|" + markerFile.toAbsolutePath());
+            detach.invoke(vm);
+            vm = null;
+
+            if (isAttached()) {
+                log(engine, RuntimeModEngine.LogLevel.SUCCESS,
+                    "JVM Instrumentation ACTIVE via direct in-process VirtualMachine.attach (PID " + pid + ").");
+                return true;
+            }
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            lastFailureDetail = "Direct self-attach failed: "
+                + cause.getClass().getSimpleName() + ": " + cause.getMessage();
+            log(engine, RuntimeModEngine.LogLevel.INFO, lastFailureDetail);
+        } finally {
+            if (vm != null) {
+                try {
+                    vm.getClass().getMethod("detach").invoke(vm);
+                } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
     private static boolean enterStandardFallback(RuntimeModEngine engine, String reason) {
         attachState = AttachState.STANDARD_FALLBACK;
         initialAttemptCompleted = true;
         lastFailureDetail = reason != null ? reason : "Restricted JVM blocked dynamic attach";
         log(engine, RuntimeModEngine.LogLevel.WARN,
-            STANDARD_MODE_BANNER + " — Mixin mods will route cleanly to /mods with 1-click Clean Exit."
-                + (lastFailureDetail.isBlank() ? "" : " (" + lastFailureDetail + ")"));
+            STANDARD_MODE_BANNER + " — " + lastFailureDetail);
         return false;
     }
 
