@@ -6,6 +6,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.fabricmc.loader.api.FabricLoader;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.tree.ClassNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.MixinEnvironment;
@@ -45,15 +48,17 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * Live SpongePowered Mixin weaver and JVM class retransformer for ModSwitcher 1.2.
+ * Live SpongePowered Mixin weaver and JVM class retransformer for ModSwitcher 1.2.1.
  *
- * - Extracts & recursively loads nested Jar-in-Jar (META-INF/jars/*.jar) libraries into KnotClassLoader.
- * - Binds IMixinService & ReferenceMapper via Config#onLoad(IMixinService, String, MixinEnvironment)
- *   in MixinEnvironment.Phase.DEFAULT so Intermediary refmaps (net.minecraft.class_XXXX) resolve live.
- * - Zero heap bloat: ClassFileTransformer exits immediately for unrelated JVM classes and
- *   only snapshots pristineClassBytes when liveWeaveInternalNames.contains(className).
- * - Post-processes Mixin-transformed bytecode with LiveMixinTrampolineRewriter so added
- *   handler$ methods and synthetic fields are extracted into companion trampoline classes.
+ * - Recursively extracts & loads nested Jar-in-Jar (META-INF/jars/*.jar) libraries into KnotClassLoader.
+ * - Unlocks SpongePowered Mixin's frozen post-startup MixinProcessor (lock / locked -> false).
+ * - Invokes onLoad(IMixinService, name, Phase.DEFAULT) on both Config and MixinConfig so
+ *   ReferenceMapper loads *-refmap.json from KnotClassLoader and populates Intermediary targets.
+ * - Directly promotes newly prepared MixinConfig instances into MixinProcessor.configs and
+ *   includes a direct MixinProcessor#applyMixins(env, name, classNode) fallback if transformClassBytes
+ *   skips post-startup weaving.
+ * - Runs LiveMixinTrampolineRewriter so added handler$ methods and fields bypass JVM retransformClasses
+ *   schema-change restrictions cleanly with zero heap bloat for unrelated classes.
  */
 public final class LiveMixinInjector {
 
@@ -97,7 +102,7 @@ public final class LiveMixinInjector {
             return false;
         }
         Path normalized = jarPath.toAbsolutePath().normalize();
-        boolean added = false;
+        boolean added;
 
         if (classpathAddedJars.add(normalized)) {
             added = appendSingleJarToClasspath(normalized);
@@ -228,13 +233,12 @@ public final class LiveMixinInjector {
             }
         }
 
-        // Bind IMixinService & ReferenceMapper in DEFAULT phase and harvest resolved Intermediary targets
+        // Bind IMixinService & ReferenceMapper in DEFAULT phase, unlock MixinProcessor, and harvest Intermediary targets
         Set<String> resolvedFromConfigs = forceMixinProcessorActivateConfigs(new HashSet<>(registeredConfigs));
         engine.log(RuntimeModEngine.LogLevel.INFO,
             "Resolved Mixin targets for " + mod.name() + ": " + resolvedFromConfigs);
         candidateTargets.addAll(resolvedFromConfigs);
 
-        // Clear stale ClassInfo metadata cache for every candidate & resolved Intermediary target
         for (String dotted : candidateTargets) {
             resetStaleClassInfo(dotted.replace('.', '/'), dotted);
         }
@@ -376,18 +380,23 @@ public final class LiveMixinInjector {
                         byte[] transformed = mixinTransformer.transformClassBytes(dotted, dotted, classfileBuffer);
                         boolean changed = isBytecodeMutated(classfileBuffer, transformed);
 
+                        // Fallback 1: reset stale ClassInfo and call internal transformClass(env, dotted, bytes)
                         if (!changed) {
                             resetStaleClassInfo(className, dotted);
                             byte[] retry = invokeInternalTransformClass(activeTransformer, env, dotted, classfileBuffer);
                             if (isBytecodeMutated(classfileBuffer, retry)) {
                                 transformed = retry;
                                 changed = true;
-                            } else {
-                                byte[] retry2 = mixinTransformer.transformClassBytes(dotted, dotted, classfileBuffer);
-                                if (isBytecodeMutated(classfileBuffer, retry2)) {
-                                    transformed = retry2;
-                                    changed = true;
-                                }
+                            }
+                        }
+
+                        // Fallback 2: directly invoke MixinProcessor#applyMixins(env, dotted, ClassNode)
+                        if (!changed) {
+                            resetStaleClassInfo(className, dotted);
+                            byte[] applied = invokeProcessorApplyMixins(activeTransformer, env, dotted, classfileBuffer);
+                            if (isBytecodeMutated(classfileBuffer, applied)) {
+                                transformed = applied;
+                                changed = true;
                             }
                         }
 
@@ -494,6 +503,47 @@ public final class LiveMixinInjector {
         return null;
     }
 
+    /**
+     * Direct fallback invoking MixinProcessor#applyMixins(MixinEnvironment, String, ClassNode)
+     * in case MixinTransformer's outer wrapper skips post-startup transformations.
+     */
+    private static byte[] invokeProcessorApplyMixins(
+        Object transformer,
+        MixinEnvironment env,
+        String dottedName,
+        byte[] classfileBuffer
+    ) {
+        try {
+            Field procField = findDeclaredField(transformer.getClass(), "processor");
+            if (procField == null) {
+                return null;
+            }
+            procField.setAccessible(true);
+            Object processor = procField.get(transformer);
+            if (processor == null) {
+                return null;
+            }
+            unlockMixinProcessor(processor);
+
+            Method applyMixins = findDeclaredMethod(processor.getClass(), "applyMixins",
+                MixinEnvironment.class, String.class, ClassNode.class);
+            if (applyMixins == null) {
+                return null;
+            }
+            applyMixins.setAccessible(true);
+
+            ClassNode node = new ClassNode();
+            new ClassReader(classfileBuffer).accept(node, 0);
+            Object applied = applyMixins.invoke(processor, env, dottedName, node);
+            if (Boolean.TRUE.equals(applied)) {
+                ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+                node.accept(cw);
+                return cw.toByteArray();
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     @SuppressWarnings("unchecked")
     private Set<String> forceMixinProcessorActivateConfigs(Set<String> targetConfigNames) {
         Set<String> resolvedTargets = new LinkedHashSet<>();
@@ -527,7 +577,11 @@ public final class LiveMixinInjector {
                 extensions = extField.get(processor);
             }
 
-            // 1. Initialize every matching Config in Mixins.getConfigs() via onLoad(IMixinService, String, MixinEnvironment)
+            // 1. Unlock SpongePowered Mixin's frozen post-startup MixinProcessor (lock / locked -> false)
+            unlockMixinProcessor(processor);
+
+            // 2. Initialize every matching Config & inner MixinConfig via onLoad(IMixinService, String, MixinEnvironment)
+            List<Object> preparedInnerConfigs = new ArrayList<>();
             Set<Config> globalConfigs = Mixins.getConfigs();
             if (globalConfigs != null) {
                 for (Config cfg : globalConfigs) {
@@ -538,17 +592,16 @@ public final class LiveMixinInjector {
                     invokeConfigOnLoad(cfg, service, name, defaultEnv);
                     Object innerMixinConfig = cfg.getConfig();
                     if (innerMixinConfig != null) {
+                        invokeConfigOnLoad(innerMixinConfig, service, name, defaultEnv);
                         alignConfigEnvironment(innerMixinConfig, defaultEnv);
                         invokeConfigLifecycle(innerMixinConfig, extensions);
                         collectTargetsFromMixinConfig(innerMixinConfig, resolvedTargets);
+                        preparedInnerConfigs.add(innerMixinConfig);
                     }
                 }
             }
 
-            // 1b. Unlock SpongePowered Mixin's frozen post-startup MixinProcessor (lock / locked boolean fields)
-            unlockMixinProcessor(processor);
-
-            // 2. Run selectConfigs and prepareConfigs on MixinProcessor for DEFAULT phase
+            // 3. Run selectConfigs and prepareConfigs on MixinProcessor for DEFAULT phase
             for (Method m : processor.getClass().getDeclaredMethods()) {
                 if ("selectConfigs".equals(m.getName()) && m.getParameterCount() == 1) {
                     m.setAccessible(true);
@@ -566,29 +619,44 @@ public final class LiveMixinInjector {
                 }
             }
 
-            // 3. Promote pendingConfigs -> active configs and harvest resolved Intermediary target classes
+            // 4. Promote pendingConfigs -> active configs and guarantee all prepared inner MixinConfigs are active
             Field pendingField = findDeclaredField(processor.getClass(), "pendingConfigs");
             Field activeField = findDeclaredField(processor.getClass(), "configs");
-            if (pendingField != null && activeField != null) {
-                pendingField.setAccessible(true);
+            if (activeField != null) {
                 activeField.setAccessible(true);
-                Object pendingObj = pendingField.get(processor);
                 Object activeObj = activeField.get(processor);
-                if (pendingObj instanceof Collection<?> pendingCol && activeObj instanceof Collection<?> activeCol) {
+                if (activeObj instanceof Collection<?> activeCol) {
                     Collection<Object> activeMutable = (Collection<Object>) activeCol;
-                    Iterator<?> it = pendingCol.iterator();
-                    while (it.hasNext()) {
-                        Object mc = it.next();
-                        String cfgName = extractConfigName(mc);
-                        if (cfgName != null && targetConfigNames.contains(cfgName)) {
-                            invokeConfigLifecycle(mc, extensions);
-                            collectTargetsFromMixinConfig(mc, resolvedTargets);
-                            it.remove();
-                            if (!activeMutable.contains(mc)) {
-                                activeMutable.add(mc);
+
+                    if (pendingField != null) {
+                        pendingField.setAccessible(true);
+                        Object pendingObj = pendingField.get(processor);
+                        if (pendingObj instanceof Collection<?> pendingCol) {
+                            Iterator<?> it = pendingCol.iterator();
+                            while (it.hasNext()) {
+                                Object mc = it.next();
+                                String cfgName = extractConfigName(mc);
+                                if (cfgName != null && targetConfigNames.contains(cfgName)) {
+                                    alignConfigEnvironment(mc, defaultEnv);
+                                    invokeConfigLifecycle(mc, extensions);
+                                    collectTargetsFromMixinConfig(mc, resolvedTargets);
+                                    it.remove();
+                                    if (!activeMutable.contains(mc)) {
+                                        activeMutable.add(mc);
+                                    }
+                                    engine.log(RuntimeModEngine.LogLevel.INFO,
+                                        "Activated MixinConfig '" + cfgName + "' with Intermediary refmap.");
+                                }
                             }
+                        }
+                    }
+
+                    for (Object mc : preparedInnerConfigs) {
+                        collectTargetsFromMixinConfig(mc, resolvedTargets);
+                        if (!activeMutable.contains(mc)) {
+                            activeMutable.add(mc);
                             engine.log(RuntimeModEngine.LogLevel.INFO,
-                                "Activated MixinConfig '" + cfgName + "' with Intermediary refmap.");
+                                "Registered MixinConfig '" + extractConfigName(mc) + "' into MixinProcessor.configs.");
                         }
                     }
                 }
@@ -632,16 +700,23 @@ public final class LiveMixinInjector {
         } catch (Throwable ignored) {}
     }
 
-    private static void invokeConfigOnLoad(Config cfg, Object service, String name, MixinEnvironment env) {
-        try {
-            for (Method m : cfg.getClass().getDeclaredMethods()) {
+    private static void invokeConfigOnLoad(Object targetObj, Object service, String name, MixinEnvironment env) {
+        if (targetObj == null) {
+            return;
+        }
+        Class<?> cur = targetObj.getClass();
+        while (cur != null) {
+            for (Method m : cur.getDeclaredMethods()) {
                 if ("onLoad".equals(m.getName()) && m.getParameterCount() == 3) {
-                    m.setAccessible(true);
-                    m.invoke(cfg, service, name, env);
-                    return;
+                    try {
+                        m.setAccessible(true);
+                        m.invoke(targetObj, service, name, env);
+                        return;
+                    } catch (Throwable ignored) {}
                 }
             }
-        } catch (Throwable ignored) {}
+            cur = cur.getSuperclass();
+        }
     }
 
     private static void collectTargetsFromMixinConfig(Object mixinConfig, Set<String> out) {
@@ -682,12 +757,20 @@ public final class LiveMixinInjector {
                     m.setAccessible(true);
                     if (m.getParameterCount() == 1 && extensions != null) {
                         m.invoke(mixinConfig, extensions);
-                        return;
+                        break;
                     } else if (m.getParameterCount() == 0) {
                         m.invoke(mixinConfig);
-                        return;
+                        break;
                     }
                 }
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Method postInit = findDeclaredMethod(mixinConfig.getClass(), "postInitialise");
+            if (postInit != null) {
+                postInit.setAccessible(true);
+                postInit.invoke(mixinConfig);
             }
         } catch (Throwable ignored) {}
     }

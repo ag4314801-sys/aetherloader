@@ -33,8 +33,8 @@ import java.util.jar.JarOutputStream;
 /**
  * ASM bytecode post-processor that eliminates JVM Instrumentation#retransformClasses
  * schema-change errors ("attempted to add a method/field") AND prevents IllegalAccessError
- * when moved Mixin handler$ methods access private/protected @Shadow fields or methods
- * on the target Minecraft class.
+ * or VerifyError when moved Mixin handler$ methods access private/protected @Shadow fields,
+ * methods, or super-calls on the target Minecraft class.
  */
 public final class LiveMixinTrampolineRewriter {
 
@@ -68,6 +68,7 @@ public final class LiveMixinTrampolineRewriter {
         new ClassReader(mixinTransformedBytes).accept(modNode, 0);
 
         String targetOwner = modNode.name;
+        String targetSuper = modNode.superName;
         Set<String> origMethodKeys = new HashSet<>();
         for (MethodNode m : origNode.methods) {
             origMethodKeys.add(m.name + m.desc);
@@ -153,22 +154,15 @@ public final class LiveMixinTrampolineRewriter {
 
         // 3. Rewrite calls inside target class (only calls to moved methods/fields)
         for (MethodNode m : modNode.methods) {
-            rewriteMethodInstructions(m, targetOwner, trampolineInternal, movedMethodMap, movedFieldMap, false);
+            rewriteMethodInstructions(m, targetOwner, targetSuper, trampolineInternal, movedMethodMap, movedFieldMap, false);
         }
-        // 4. Rewrite calls inside trampoline class (moved members AND @Shadow accesses on targetOwner)
+        // 4. Rewrite calls inside trampoline class (moved members, @Shadow accesses, and super calls)
         for (MethodNode m : trampoline.methods) {
-            rewriteMethodInstructions(m, targetOwner, trampolineInternal, movedMethodMap, movedFieldMap, true);
+            rewriteMethodInstructions(m, targetOwner, targetSuper, trampolineInternal, movedMethodMap, movedFieldMap, true);
         }
 
-        // 5. Emit and load trampoline class into target ClassLoader (KnotClassLoader)
-        ClassWriter trampWriter = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES) {
-            @Override
-            protected ClassLoader getClassLoader() {
-                return targetLoader != null ? targetLoader : Thread.currentThread().getContextClassLoader();
-            }
-        };
-        trampoline.accept(trampWriter);
-        byte[] trampolineBytes = trampWriter.toByteArray();
+        // 5. Emit and load trampoline class into target ClassLoader (safe COMPUTE_FRAMES fallback)
+        byte[] trampolineBytes = emitClassBytesSafe(trampoline, targetLoader);
         String trampolineDotted = trampolineInternal.replace('/', '.');
         defineTrampolineClass(trampolineDotted, trampolineInternal, trampolineBytes, targetLoader, trampolineDir, injector);
 
@@ -186,9 +180,27 @@ public final class LiveMixinTrampolineRewriter {
         return new RewriteResult(cleanTargetBytes, trampolineDotted, addedMethods.size(), addedFields.size());
     }
 
+    private static byte[] emitClassBytesSafe(ClassNode node, ClassLoader targetLoader) {
+        try {
+            ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES) {
+                @Override
+                protected ClassLoader getClassLoader() {
+                    return targetLoader != null ? targetLoader : Thread.currentThread().getContextClassLoader();
+                }
+            };
+            node.accept(cw);
+            return cw.toByteArray();
+        } catch (Throwable ignored) {
+            ClassWriter fallback = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+            node.accept(fallback);
+            return fallback.toByteArray();
+        }
+    }
+
     private static void rewriteMethodInstructions(
         MethodNode method,
         String targetOwner,
+        String targetSuper,
         String trampolineInternal,
         Map<String, MovedMethod> movedMethods,
         Map<String, MovedField> movedFields,
@@ -197,22 +209,29 @@ public final class LiveMixinTrampolineRewriter {
         if (method.instructions == null) {
             return;
         }
-        // Snapshot list so we can replace instructions safely without skipping or looping
         AbstractInsnNode[] snapshot = method.instructions.toArray();
         int nextTempLocal = Math.max(method.maxLocals, Type.getArgumentsAndReturnSizes(method.desc) >> 2) + 4;
 
         for (AbstractInsnNode insn : snapshot) {
-            if (insn instanceof MethodInsnNode minsn && targetOwner.equals(minsn.owner)) {
-                MovedMethod moved = movedMethods.get(minsn.name + minsn.desc);
-                if (moved != null) {
-                    minsn.setOpcode(Opcodes.INVOKESTATIC);
-                    minsn.owner = trampolineInternal;
-                    minsn.name = moved.newName();
-                    minsn.desc = moved.staticDesc();
-                    minsn.itf = false;
-                } else if (insideTrampoline && !"<init>".equals(minsn.name) && !"<clinit>".equals(minsn.name)) {
-                    // Rewrite @Shadow / private method call on targetOwner via LiveMixinReflectiveAccess
-                    nextTempLocal = rewriteTargetMethodToReflective(method, minsn, targetOwner, nextTempLocal);
+            if (insn instanceof MethodInsnNode minsn) {
+                if (targetOwner.equals(minsn.owner)) {
+                    MovedMethod moved = movedMethods.get(minsn.name + minsn.desc);
+                    if (moved != null) {
+                        minsn.setOpcode(Opcodes.INVOKESTATIC);
+                        minsn.owner = trampolineInternal;
+                        minsn.name = moved.newName();
+                        minsn.desc = moved.staticDesc();
+                        minsn.itf = false;
+                    } else if (insideTrampoline && !"<init>".equals(minsn.name) && !"<clinit>".equals(minsn.name)) {
+                        nextTempLocal = rewriteTargetMethodToReflective(method, minsn, targetOwner, nextTempLocal);
+                    }
+                } else if (insideTrampoline
+                    && minsn.getOpcode() == Opcodes.INVOKESPECIAL
+                    && !"<init>".equals(minsn.name)
+                    && targetSuper != null
+                    && targetSuper.equals(minsn.owner)) {
+                    // Prevent VerifyError on super-class INVOKESPECIAL inside static trampoline
+                    nextTempLocal = rewriteTargetMethodToReflective(method, minsn, targetSuper, nextTempLocal);
                 }
             } else if (insn instanceof FieldInsnNode finsn && targetOwner.equals(finsn.owner)) {
                 MovedField moved = movedFields.get(finsn.name + ":" + finsn.desc);
@@ -240,7 +259,6 @@ public final class LiveMixinTrampolineRewriter {
                         method.instructions.set(finsn, call);
                     }
                 } else if (insideTrampoline) {
-                    // Rewrite @Shadow / private field access on targetOwner via LiveMixinReflectiveAccess
                     nextTempLocal = rewriteTargetFieldToReflective(method, finsn, targetOwner, nextTempLocal);
                 }
             }
@@ -266,14 +284,12 @@ public final class LiveMixinTrampolineRewriter {
                 "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", false));
             emitUnboxOrCast(rep, fieldType);
         } else if (op == Opcodes.GETFIELD) {
-            // Stack: [instance]
             rep.add(new LdcInsnNode(targetOwner));
             rep.add(new LdcInsnNode(finsn.name));
             rep.add(new MethodInsnNode(Opcodes.INVOKESTATIC, REFLECTIVE_ACCESS_OWNER, "getField",
                 "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", false));
             emitUnboxOrCast(rep, fieldType);
         } else if (op == Opcodes.PUTSTATIC) {
-            // Stack: [value]
             emitBoxIfPrimitive(rep, fieldType);
             int valSlot = tempLocal;
             tempLocal += 1;
@@ -285,7 +301,6 @@ public final class LiveMixinTrampolineRewriter {
             rep.add(new MethodInsnNode(Opcodes.INVOKESTATIC, REFLECTIVE_ACCESS_OWNER, "setField",
                 "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)V", false));
         } else if (op == Opcodes.PUTFIELD) {
-            // Stack: [instance, value]
             emitBoxIfPrimitive(rep, fieldType);
             int valSlot = tempLocal;
             int instSlot = tempLocal + 1;
@@ -329,7 +344,6 @@ public final class LiveMixinTrampolineRewriter {
             rep.add(new VarInsnNode(Opcodes.ASTORE, instSlot));
         }
 
-        // Push instance (or null)
         if (isStatic) {
             rep.add(new InsnNode(Opcodes.ACONST_NULL));
         } else {
@@ -339,7 +353,6 @@ public final class LiveMixinTrampolineRewriter {
         rep.add(new LdcInsnNode(minsn.name));
         rep.add(new LdcInsnNode(minsn.desc));
 
-        // Build Object[argTypes.length]
         pushInt(rep, argTypes.length);
         rep.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
         for (int i = 0; i < argTypes.length; i++) {

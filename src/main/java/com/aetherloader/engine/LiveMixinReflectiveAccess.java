@@ -58,14 +58,23 @@ public final class LiveMixinReflectiveAccess {
         }
     }
 
+    private static Class<?> loadTargetClass(String dottedName) throws ClassNotFoundException {
+        ClassLoader ctx = Thread.currentThread().getContextClassLoader();
+        if (ctx != null) {
+            try {
+                return Class.forName(dottedName, false, ctx);
+            } catch (ClassNotFoundException ignored) {}
+        }
+        return Class.forName(dottedName, false, LiveMixinReflectiveAccess.class.getClassLoader());
+    }
+
     private static Field resolveField(String ownerInternal, String fieldName) throws Exception {
         String key = ownerInternal + "#" + fieldName;
         Field cached = FIELD_CACHE.get(key);
         if (cached != null) {
             return cached;
         }
-        Class<?> clazz = Class.forName(ownerInternal.replace('/', '.'), false,
-            Thread.currentThread().getContextClassLoader());
+        Class<?> clazz = loadTargetClass(ownerInternal.replace('/', '.'));
         Class<?> cur = clazz;
         while (cur != null) {
             try {
@@ -86,9 +95,8 @@ public final class LiveMixinReflectiveAccess {
         if (cached != null) {
             return cached;
         }
-        ClassLoader cl = Thread.currentThread().getContextClassLoader();
-        Class<?> clazz = Class.forName(ownerInternal.replace('/', '.'), false, cl);
-        Class<?>[] paramTypes = parseParamTypes(methodDesc, cl);
+        Class<?> clazz = loadTargetClass(ownerInternal.replace('/', '.'));
+        Class<?>[] paramTypes = parseParamTypes(methodDesc, clazz.getClassLoader());
 
         Class<?> cur = clazz;
         while (cur != null) {
