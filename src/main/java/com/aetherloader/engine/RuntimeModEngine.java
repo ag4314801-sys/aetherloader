@@ -40,8 +40,9 @@ import java.util.stream.Stream;
 
 /**
  * Standalone runtime Fabric mod & Mixin injection engine for ModSwitcher 1.2.
- * Automatically downloads & injects fabric-language-kotlin (and silk-all when declared)
- * into KnotClassLoader and invokes KotlinAdapter#create so Kotlin mods hot-swap live.
+ * Automatically extracts nested Jar-in-Jar libraries, loads fabric-language-kotlin and
+ * silk-all into KnotClassLoader, invokes KotlinAdapter#create for Kotlin singletons,
+ * weaves Mixins live, and refreshes F3 / HUD caches immediately after injection.
  */
 public final class RuntimeModEngine {
 
@@ -197,7 +198,7 @@ public final class RuntimeModEngine {
 
     /**
      * Ensures fabric-language-kotlin (and silk-all when requested) are present and
-     * injected into Fabric's KnotClassLoader before loading a Kotlin mod.
+     * injected into Fabric's KnotClassLoader (including nested META-INF/jars/*.jar).
      */
     public void ensureKotlinRuntimeLoaded(boolean includeSilk) {
         if (resolveKotlinAdapterClass(Thread.currentThread().getContextClassLoader()) == null) {
@@ -378,10 +379,10 @@ public final class RuntimeModEngine {
                 ensureKotlinRuntimeLoaded(freshInfo.dependsOnSilk());
             }
 
-            // 2. Append target mod JAR to Fabric's active KnotClassLoader
+            // 2. Append target mod JAR AND all nested META-INF/jars/*.jar libraries to KnotClassLoader
             mixinInjector.addJarToFabricClasspath(targetJar);
 
-            // 3. Weave & retransform Mixins live
+            // 3. Weave & retransform Mixins live with Intermediary refmap binding
             if (freshInfo.hasMixins()) {
                 LiveMixinInjector.MixinInjectionHandle handle = mixinInjector.injectMixins(freshInfo);
                 retransformedCount = handle.retransformedCount();
@@ -429,6 +430,11 @@ public final class RuntimeModEngine {
             LoadedHotMod loaded = new LoadedHotMod(freshInfo, classLoader, createdEntrypoints, newlyAddedKeys);
             activeHotMods.put(freshInfo.id(), loaded);
 
+            // 8. Auto-refresh F3 / HUD caches immediately after Mixin injection
+            if (freshInfo.hasMixins()) {
+                refreshHudAndDebugCaches();
+            }
+
             boolean needsWorldReload = freshInfo.compatibility() == ModCompatibility.WORLD_RELOAD;
             if (needsWorldReload && WorldReloadBridge.canSaveAndRejoin(MinecraftClient.getInstance())) {
                 pendingWorldReloadMod = freshInfo;
@@ -458,6 +464,35 @@ public final class RuntimeModEngine {
             LOGGER.error("Rollback stacktrace for {}:\n{}", mod.id(), sw);
             return new InjectionResult(false, errMsg, false, false, 0);
         }
+    }
+
+    /**
+     * Schedules a client-thread refresh that reflectively clears client.inGameHud.getDebugHud()
+     * so F3 and HUD mods (Better Vanilla F3, AppleSkin, etc.) redraw immediately in-game.
+     */
+    private void refreshHudAndDebugCaches() {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client == null) {
+            return;
+        }
+        client.execute(() -> {
+            try {
+                if (client.inGameHud == null) {
+                    return;
+                }
+                Object debugHud = client.inGameHud.getDebugHud();
+                if (debugHud != null) {
+                    for (Method m : debugHud.getClass().getMethods()) {
+                        if ("clear".equals(m.getName()) && m.getParameterCount() == 0) {
+                            m.setAccessible(true);
+                            m.invoke(debugHud);
+                            log(LogLevel.INFO, "Refreshed InGameHud & DebugHud (F3) caches live.");
+                            return;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        });
     }
 
     private <T> Object instantiateEntrypoint(
@@ -573,6 +608,10 @@ public final class RuntimeModEngine {
 
         if (pendingWorldReloadMod != null && modId.equals(pendingWorldReloadMod.id())) {
             pendingWorldReloadMod = null;
+        }
+
+        if (restored > 0) {
+            refreshHudAndDebugCaches();
         }
 
         System.gc();
